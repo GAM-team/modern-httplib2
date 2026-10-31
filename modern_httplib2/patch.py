@@ -72,7 +72,7 @@ def _patch_metadata_version() -> None:
             if norm in ("httplib2", "modern-httplib2"):
                 import modern_httplib2
 
-                return getattr(modern_httplib2, "__version__", "1.32.0")
+                return getattr(modern_httplib2, "__version__", "1.32.1-1")
             return _ORIG_METADATA_VERSION(distribution_name)
 
         importlib.metadata.version = _patched_version
