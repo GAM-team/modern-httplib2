@@ -35,10 +35,13 @@ import tests
 
 
 import datetime
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
+try:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+except ImportError:
+    x509 = None
 
 
 @contextlib.contextmanager
@@ -120,6 +123,8 @@ def _h2_tls_server(max_tls_version=None, certfile=None, keyfile=None):
 
 def _generate_ca_and_localhost_cert(tmp_path, name):
     """Generate an isolated Root CA and a localhost leaf certificate signed by that CA."""
+    if x509 is None:
+        pytest.skip("cryptography binary wheel not available in this environment")
     now = datetime.datetime.now(datetime.timezone.utc)
 
     ca_key = ec.generate_private_key(ec.SECP256R1())

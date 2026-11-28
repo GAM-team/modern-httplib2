@@ -22,7 +22,10 @@ import traceback
 import urllib
 import zlib
 
-from cryptography import x509
+try:
+    from cryptography import x509
+except ImportError:
+    x509 = None
 import pytest
 
 import modern_httplib2.auto  # noqa: F401
@@ -788,10 +791,12 @@ def memoize(fun):
 
 @memoize
 def x509_serial(path):
-    with open(path, "rb") as f:
-        pem = f.read()
-    cert = x509.load_pem_x509_certificate(pem)
-    return cert.serial_number
+    if x509 is not None:
+        with open(path, "rb") as f:
+            pem = f.read()
+        cert = x509.load_pem_x509_certificate(pem)
+        return cert.serial_number
+    return int(ssl._ssl._test_decode_cert(path)["serialNumber"], 16)
 
 
 def rebuild_uri(old, scheme=_missing, netloc=_missing, host=_missing, port=_missing, path=_missing):

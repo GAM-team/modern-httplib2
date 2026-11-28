@@ -16,6 +16,7 @@ import h2.config
 import h2.connection
 import h2.events
 import httpcore
+import pytest
 
 import httplib2
 import tests
@@ -249,6 +250,8 @@ def test_http2_can_be_disabled():
 
 
 def test_google_auth_httplib2_authorized_http_integration():
+    pytest.importorskip("google.auth.credentials")
+    pytest.importorskip("google_auth_httplib2")
     import google.auth.credentials
     import google_auth_httplib2
 
