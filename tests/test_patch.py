@@ -43,21 +43,28 @@ def test_unpatch_and_repatch():
 
 def test_google_libraries_interop():
     try:
+        import google.auth.credentials
         import google_auth_httplib2
-        import googleapiclient.discovery
+        import googleapiclient.discovery  # noqa: F401
     except ImportError:
         pytest.skip("google libraries not installed in this environment")
 
     assert is_patched()
     # Ensure google_auth_httplib2 sees modern_httplib2
     assert sys.modules["httplib2"] is modern_httplib2
-    # Verify instantiating an Http instance works
-    http = modern_httplib2.Http()
-    assert isinstance(http, modern_httplib2.Http)
+    assert google_auth_httplib2.httplib2 is modern_httplib2
+    # Verify AuthorizedHttp defaults to modern_httplib2.Http
+    authed = google_auth_httplib2.AuthorizedHttp(google.auth.credentials.AnonymousCredentials())
+    assert isinstance(authed.http, modern_httplib2.Http)
 
 
 def test_package_metadata():
-    assert modern_httplib2.__version__ == "1.32.1-1"
+    from pathlib import Path
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    expected_version = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    assert modern_httplib2.__version__ == expected_version
     assert modern_httplib2.__author__ == "Jay Lee"
     assert modern_httplib2.__email__ == "jay0lee@gmail.com"
 

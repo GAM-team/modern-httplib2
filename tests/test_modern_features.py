@@ -11,11 +11,11 @@ import contextlib
 import socket
 import threading
 
+import h2
 import h2.config
 import h2.connection
 import h2.events
 import httpcore
-import httpx
 
 import httplib2
 import tests
@@ -33,7 +33,8 @@ def test_httpx_httpcore_backend_inspection():
         assert isinstance(conn_wrapper, httplib2.HTTPConnectionWithTimeout)
         assert isinstance(conn_wrapper.httpcore_pool, httpcore.ConnectionPool)
         assert len(conn_wrapper.httpcore_pool.connections) == 1
-        assert httpx.__version__
+        assert httpcore.__version__
+        assert h2.__version__
     http.close()
 
 

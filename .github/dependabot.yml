@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # Keep GitHub Actions up to date in a single low-noise monthly PR.
+  # Runtime Python dependencies are intentionally NOT managed by Dependabot so
+  # minimum version floors in pyproject.toml stay flexible for downstream users;
+  # weekly scheduled CI tests both floor bounds and latest PyPI releases.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

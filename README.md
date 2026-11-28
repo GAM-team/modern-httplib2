@@ -1,17 +1,17 @@
 # modern-httplib2
 
-A 100% compatible, zero-code-change drop-in replacement for Python's [`httplib2`](https://github.com/httplib2/httplib2) library, powered under the hood by [`httpx`](https://www.python-httpx.org/) and [`httpcore`](https://www.encode.io/httpcore/).
+A 100% compatible, zero-code-change drop-in replacement for Python's [`httplib2`](https://github.com/httplib2/httplib2) library, powered under the hood by [`httpcore`](https://www.encode.io/httpcore/) and [`h2`](https://python-hyper.org/projects/h2/).
 
 ## Why `modern-httplib2`?
 
 Legacy `httplib2` is deeply embedded across the Python ecosystem (notably via `google-api-python-client`, `google-auth-httplib2`, and multi-threaded tools like GAM), but its original transport layer is built directly on Python's low-level `http.client` with single-socket state per `Http()` instance.
 
-`modern-httplib2` keeps the exact `httplib2` public API, module layout, exception hierarchy, RFC 2616 caching, authentication schemes (`Basic`, `Digest`, `WSSE`, `GoogleLogin`, `HmacDigest`), and `ProxyInfo` semantics while replacing the underlying transport engine with **`httpx` (`httpcore` + `h2`)**:
+`modern-httplib2` keeps the exact `httplib2` public API, module layout, exception hierarchy, RFC 2616 caching, authentication schemes (`Basic`, `Digest`), and `ProxyInfo` semantics while replacing the underlying transport engine with **`httpcore` + `h2`**:
 
 - **Python Package & PyPI Name**: Published as [`modern-httplib2`](https://pypi.org/project/modern-httplib2/), importing as `modern_httplib2`.
 - **Transparent Interceptor / Auto-Patching**: Providing `import modern_httplib2.auto` or `modern_httplib2.patch()` which mounts `modern_httplib2` into `sys.modules["httplib2"]`. Existing dependencies like `google-api-python-client` and `google-auth-httplib2` automatically and transparently use `modern_httplib2` without any code changes to Google's libraries.
 - **Direct Import Support**: Use directly via `import modern_httplib2` or `import modern_httplib2 as httplib2`.
-- **Modern `httpx` / `httpcore` Transport**: Uses `httpx`'s `httpcore` connection pool and `h11`/`h2` protocol state machines.
+- **Lean `httpcore` + `h2` Transport**: Uses `httpcore`'s synchronous connection pool and `h11`/`h2` protocol state machines directly with minimal runtime dependencies.
 - **True Multi-Threaded HTTP/2 Multiplexing**: Multiple threads sharing a single `Http()` instance multiplex concurrent requests over a **single TCP+TLS HTTP/2 connection** (up to 100 concurrent streams per connection), even on cold start.
 - **Thread-Safe Connection Pooling**: Unlike upstream `httplib2.Http()` (which is notorious for thread-safety crashes when shared across threads), `modern-httplib2` uses thread-local active request dispatch backed by a thread-safe per-origin `httpcore.ConnectionPool` (`pool_maxsize=16` by default).
 - **Transparent HTTP/2 over TLS (ALPN `h2`)**: Automatically negotiates HTTP/2 on HTTPS connections when the server advertises `h2` via TLS ALPN, with seamless fallback to HTTP/1.1.
@@ -140,3 +140,11 @@ resp, content = authed_http.request("https://www.googleapis.com/oauth2/v1/ token
 ```bash
 .venv/bin/pytest
 ```
+
+---
+
+## Maintenance & Compatibility
+
+`modern-httplib2` is maintained as a stable, low-churn drop-in transport layer:
+- **Upstream Alignment**: Automated weekly checks monitor [`httplib2/httplib2`](https://github.com/httplib2/httplib2) for protocol or security updates.
+- **Continuous Canary Testing**: Weekly scheduled CI runs test against both minimum supported dependency versions and the latest PyPI releases of `httpcore`, `h2`, `pyparsing`, `certifi`, `google-auth`, `google-auth-httplib2`, `google-api-python-client`, pre-release CPython, and `pip-audit`.

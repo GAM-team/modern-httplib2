@@ -1,0 +1,86 @@
+name: Upstream httplib2 Watcher
+
+on:
+  schedule:
+    # Weekly check (Mondays 08:37 UTC) for new commits or tags in httplib2/httplib2
+    - cron: "37 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    name: Check httplib2/httplib2 for New Activity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Compare against last reviewed upstream commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          THIS_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          BASELINE=$(tr -d '[:space:]' < .github/UPSTREAM_HTTPLIB2_COMMIT)
+          echo "Last reviewed httplib2/httplib2 commit: $BASELINE"
+
+          COMPARE_JSON=$(gh api "repos/httplib2/httplib2/compare/${BASELINE}...master")
+          AHEAD_BY=$(echo "$COMPARE_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin)['ahead_by'])")
+
+          if [ "$AHEAD_BY" -eq 0 ]; then
+            echo "No new commits in httplib2/httplib2 since $BASELINE."
+            exit 0
+          fi
+
+          HEAD_SHA=$(echo "$COMPARE_JSON" | python3 -c "import sys, json; print(json.load(sys.stdin)['commits'][-1]['sha'])")
+          SHORT_SHA="${HEAD_SHA:0:7}"
+          LATEST_TAG=$(gh api "repos/httplib2/httplib2/tags?per_page=1" --jq '.[0].name')
+
+          EXISTING=$(gh issue list --repo "$THIS_REPO" --state open --search "in:title ${SHORT_SHA}" --json number --jq 'length')
+          if [ "$EXISTING" -gt 0 ]; then
+            echo "Open issue already exists for upstream commit $SHORT_SHA."
+            exit 0
+          fi
+
+          BODY=$(COMPARE_JSON="$COMPARE_JSON" BASELINE="$BASELINE" HEAD_SHA="$HEAD_SHA" LATEST_TAG="$LATEST_TAG" python3 - << 'EOF'
+          import json, os
+
+          data = json.loads(os.environ["COMPARE_JSON"])
+          baseline = os.environ["BASELINE"]
+          head_sha = os.environ["HEAD_SHA"]
+          latest_tag = os.environ["LATEST_TAG"]
+
+          lines = [
+              f"Upstream [`httplib2/httplib2`](https://github.com/httplib2/httplib2) has **{data['ahead_by']}** new commit(s) since `{baseline[:7]}`.",
+              "",
+              f"- **Latest upstream tag**: `{latest_tag}`",
+              f"- **Diff link**: https://github.com/httplib2/httplib2/compare/{baseline[:7]}...{head_sha[:7]}",
+              "",
+              "### Commits",
+          ]
+          for c in data["commits"]:
+              sha = c["sha"][:7]
+              msg = c["commit"]["message"].splitlines()[0]
+              date = c["commit"]["author"]["date"][:10]
+              url = c["html_url"]
+              lines.append(f"- [`{sha}`]({url}) ({date}): {msg}")
+
+          lines.extend([
+              "",
+              "### Maintenance Checklist",
+              "- [ ] Evaluate whether any functional or security changes apply to `modern-httplib2`.",
+              f"- [ ] Update `.github/UPSTREAM_HTTPLIB2_COMMIT` to `{head_sha}` once reviewed.",
+          ])
+          print("\n".join(lines))
+          EOF
+          )
+
+          gh issue create \
+            --repo "$THIS_REPO" \
+            --title "Upstream httplib2 activity: ${AHEAD_BY} new commit(s) (${SHORT_SHA})" \
+            --body "$BODY"

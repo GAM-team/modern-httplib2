@@ -23,6 +23,22 @@ def test_connection_type():
     assert content == b"the body"
 
 
+@pytest.mark.parametrize("retries", [0, -1])
+def test_invalid_retries(monkeypatch, retries):
+    monkeypatch.setattr(httplib2, "RETRIES", retries)
+    http = httplib2.Http()
+    http.force_exception_to_status_code = False
+    with pytest.raises(ValueError, match=r"httplib2\.RETRIES must be >= 1"):
+        http.request(tests.DUMMY_URL, connection_type=tests.MockHTTPConnection)
+
+
+def test_one_attempt(monkeypatch):
+    monkeypatch.setattr(httplib2, "RETRIES", 1)
+    response, content = httplib2.Http().request(tests.DUMMY_URL, connection_type=tests.MockHTTPConnection)
+    assert response.status == 200
+    assert content == b"the body"
+
+
 def test_bad_status_line_retry():
     http = httplib2.Http()
     old_retries = httplib2.RETRIES
@@ -684,3 +700,65 @@ def test_inject_space():
             "/?q=%20HTTP/1.1%0D%0Aignore-http:",
         )
         assert req.uri in expect
+
+
+HEADERS_VALID_CASES = [
+    (
+        {"X-pAddING": "  pad   end\t"},
+        {"x-padding": "pad   end"},
+    ),
+    (
+        {"Content-Disposition": r'attachment; filename="a\d  b.txt"'},
+        {"content-disposition": r'attachment; filename="a\d  b.txt"'},
+    ),
+    (
+        {"X-Windows-Path": r"C:\Users\admin\Documents\file.csv"},
+        {"x-windows-path": r"C:\Users\admin\Documents\file.csv"},
+    ),
+    (
+        {"X-Trailing-Backslash": r"value\\   "},
+        {"x-trailing-backslash": r"value\\"},
+    ),
+    (
+        {b"Content-Type": b"  text/plain;  charset=utf-8\t"},
+        {"content-type": "text/plain;  charset=utf-8"},
+    ),
+    (
+        {"X-Folded": "line1\r\n folded"},
+        {"x-folded": "line1 folded"},
+    ),
+    (
+        {"X-Folded-Tab": "line1  \r\n\t\tfolded   here"},
+        {"x-folded-tab": "line1 folded   here"},
+    ),
+    (
+        {"X-Multi-Fold": "part1\r\n part2\r\n\tpart3"},
+        {"x-multi-fold": "part1 part2 part3"},
+    ),
+]
+HEADERS_INVALID_CASES = [
+    {"X-Bare-LF": "line1\nline2"},
+    {"X-Bare-CR": "line1\rline2"},
+    {"X-CRLF-No-Indent": "line1\r\nline2"},
+    {"X-CRLF-Injection": "ok\r\nSet-Cookie: evil=1"},
+    {"X-Name\r\n": "val"},
+    {"X-Name\n": "val"},
+    {"X-Name\r": "val"},
+    {"": "empty-name"},
+    {"X-Space ": "val"},
+    {" X-Leading-Space": "val"},
+    {"X-Internal Space": "val"},
+    {"X-Tab\t": "val"},
+    {"X-Colon:": "val"},
+]
+
+
+@pytest.mark.parametrize("headers, expected", HEADERS_VALID_CASES)
+def test_normalize_headers_valid(headers, expected):
+    assert httplib2._normalize_headers(headers) == expected
+
+
+@pytest.mark.parametrize("headers", HEADERS_INVALID_CASES)
+def test_normalize_headers_invalid(headers):
+    with pytest.raises(ValueError):
+        httplib2._normalize_headers(headers)
