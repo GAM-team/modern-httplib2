@@ -37,7 +37,7 @@ __email__ = "jay0lee@gmail.com"
 __copyright__ = "Copyright 2026, Jay Lee"
 __contributors__ = ["Jay Lee"]
 __license__ = "MIT"
-__version__ = "1.32.1-2"
+__version__ = "1.32.1-3"
 
 _lazy_mode = None
 if hasattr(sys, "get_lazy_imports") and hasattr(sys, "set_lazy_imports"):
@@ -124,6 +124,7 @@ __all__ = [
     "RedirectLimit",
     "RedirectMissingLocation",
     "Response",
+    "TLS_GROUPS",
     "debug_print",
     "auto_downgrade_http2",
     "debuglevel",
@@ -135,6 +136,7 @@ __all__ = [
     "reset_downgraded_hosts",
     "set_auto_downgrade_http2",
     "set_enable_http2",
+    "set_tls_groups",
     "unpatch",
     "UnimplementedDigestAuthOptionError",
 ]
@@ -227,6 +229,51 @@ def reset_downgraded_hosts():
         DOWNGRADED_HOSTS.clear()
 
 
+def _normalize_tls_groups(groups):
+    if groups is None:
+        return None
+    if isinstance(groups, (list, tuple)):
+        groups = ":".join(str(g).strip() for g in groups if str(g).strip())
+    else:
+        groups = str(groups).strip()
+    return groups or None
+
+
+TLS_GROUPS = _normalize_tls_groups(
+    os.environ.get("MODERN_HTTPLIB2_TLS_GROUPS")
+    if "MODERN_HTTPLIB2_TLS_GROUPS" in os.environ
+    else os.environ.get("HTTPLIB2_TLS_GROUPS")
+)
+_INITIAL_TLS_GROUPS = TLS_GROUPS
+
+
+def _resolve_tls_groups(tls_groups, cls=None):
+    if tls_groups is not None:
+        return _normalize_tls_groups(tls_groups)
+    if cls is not None:
+        cls_groups = getattr(cls, "tls_groups", None)
+        if cls_groups is not None:
+            return _normalize_tls_groups(cls_groups)
+    if TLS_GROUPS != _INITIAL_TLS_GROUPS:
+        return _normalize_tls_groups(TLS_GROUPS)
+    if "MODERN_HTTPLIB2_TLS_GROUPS" in os.environ:
+        return _normalize_tls_groups(os.environ.get("MODERN_HTTPLIB2_TLS_GROUPS"))
+    if "HTTPLIB2_TLS_GROUPS" in os.environ:
+        return _normalize_tls_groups(os.environ.get("HTTPLIB2_TLS_GROUPS"))
+    return _normalize_tls_groups(TLS_GROUPS)
+
+
+def set_tls_groups(groups):
+    """Globally set default TLS key-exchange groups (e.g. 'X25519MLKEM768',
+    'MLKEM1024', 'X25519:P-256:P-384', or None for the SSL library default).
+    """
+    global TLS_GROUPS
+    normalized = _normalize_tls_groups(groups)
+    TLS_GROUPS = _INITIAL_TLS_GROUPS if groups is None else normalized
+    Http.tls_groups = normalized
+    HTTPSConnectionWithTimeout.tls_groups = normalized
+
+
 # A request will be tried 'RETRIES' times if it fails at the socket/connection level.
 RETRIES = 2
 
@@ -271,6 +318,18 @@ def _resolve_ca_certs(ca_certs):
 DEFAULT_TLS_VERSION = ssl.PROTOCOL_TLS_CLIENT
 
 
+_LEGACY_ECDH_CURVE_ALIASES = {
+    "P-256": "prime256v1",
+    "p-256": "prime256v1",
+    "secp256r1": "prime256v1",
+    "P-384": "secp384r1",
+    "p-384": "secp384r1",
+    "P-521": "secp521r1",
+    "p-521": "secp521r1",
+    "x25519": "X25519",
+}
+
+
 def _build_ssl_context(
     disable_ssl_certificate_validation,
     ca_certs,
@@ -280,6 +339,7 @@ def _build_ssl_context(
     minimum_version=None,
     key_password=None,
     enable_http2=False,
+    tls_groups=None,
 ):
     context = ssl.SSLContext(DEFAULT_TLS_VERSION)
     context.check_hostname = not disable_ssl_certificate_validation
@@ -297,6 +357,27 @@ def _build_ssl_context(
             if isinstance(minimum_version, str)
             else minimum_version
         )
+
+    normalized_groups = _normalize_tls_groups(tls_groups)
+    if normalized_groups is not None:
+        if hasattr(context, "set_groups"):
+            context.set_groups(normalized_groups)
+        elif (
+            ":" not in normalized_groups
+            and not normalized_groups.upper().startswith(
+                ("MLKEM", "X25519MLKEM", "SECP256R1MLKEM", "SECP384R1MLKEM", "KYBER")
+            )
+            and hasattr(context, "set_ecdh_curve")
+        ):
+            mapped_curve = _LEGACY_ECDH_CURVE_ALIASES.get(normalized_groups, normalized_groups)
+            try:
+                context.set_ecdh_curve(mapped_curve)
+            except ValueError as exc:
+                raise ssl.SSLError(f"unrecognized group: {normalized_groups!r}") from exc
+        else:
+            raise NotImplementedError(
+                "Configuring multiple or post-quantum tls_groups requires Python 3.15+ (SSLContext.set_groups)"
+            )
 
     if not disable_ssl_certificate_validation:
         context.load_verify_locations(ca_certs)
@@ -931,6 +1012,10 @@ def _is_cert_verification_error(exc):
         "no_ciphers_available",
         "no shared cipher",
         "handshake_failure",
+        "handshake failure",
+        "no_shared_group",
+        "no shared group",
+        "no_suitable_key_share",
         "insufficient_security",
     )
     return any(term in msg for term in non_downgrade_ssl_terms)
@@ -2018,6 +2103,7 @@ class HTTPSConnectionWithTimeout(HTTPConnectionWithTimeout, http.client.HTTPSCon
 
     _is_https = True
     enable_http2 = True
+    tls_groups = None
 
     def __init__(
         self,
@@ -2034,6 +2120,7 @@ class HTTPSConnectionWithTimeout(HTTPConnectionWithTimeout, http.client.HTTPSCon
         key_password=None,
         enable_http2=None,
         pool_maxsize=DEFAULT_POOL_MAXSIZE,
+        tls_groups=None,
     ):
         self._initialized = False
         self._override_sock = None
@@ -2045,6 +2132,7 @@ class HTTPSConnectionWithTimeout(HTTPConnectionWithTimeout, http.client.HTTPSCon
         self.ca_certs = _resolve_ca_certs(ca_certs)
         self.tls_maximum_version = tls_maximum_version
         self.tls_minimum_version = tls_minimum_version
+        self.tls_groups = _resolve_tls_groups(tls_groups, self.__class__)
         self.key_file = key_file
         self.cert_file = cert_file
         self.key_password = key_password
@@ -2067,6 +2155,7 @@ class HTTPSConnectionWithTimeout(HTTPConnectionWithTimeout, http.client.HTTPSCon
             minimum_version=tls_minimum_version,
             key_password=key_password,
             enable_http2=effective_h2,
+            tls_groups=self.tls_groups,
         )
         http.client.HTTPSConnection.__init__(
             self,
@@ -2172,6 +2261,7 @@ class Http:
     enable_http2 = True
     auto_downgrade_http2 = True
     pool_maxsize = DEFAULT_POOL_MAXSIZE
+    tls_groups = None
 
     def __init__(
         self,
@@ -2189,12 +2279,14 @@ class Http:
         enable_http2=None,
         auto_downgrade_http2=None,
         pool_maxsize=None,
+        tls_groups=None,
     ):
         self.proxy_info = proxy_info
         self.ca_certs = ca_certs
         self.disable_ssl_certificate_validation = disable_ssl_certificate_validation
         self.tls_maximum_version = tls_maximum_version
         self.tls_minimum_version = tls_minimum_version
+        self.tls_groups = tls_groups
         if enable_http2 is not None:
             self.enable_http2 = bool(enable_http2)
         else:
@@ -2585,11 +2677,13 @@ class Http:
                 )
                 if conn is not None and type(conn) is HTTPSConnectionWithTimeout:
                     expected_ca_certs = _resolve_ca_certs(self.ca_certs)
+                    expected_tls_groups = _resolve_tls_groups(self.tls_groups, self.__class__)
                     if (
                         bool(conn.disable_ssl_certificate_validation) != bool(self.disable_ssl_certificate_validation)
                         or conn.ca_certs != expected_ca_certs
                         or conn.tls_minimum_version != self.tls_minimum_version
                         or conn.tls_maximum_version != self.tls_maximum_version
+                        or conn.tls_groups != expected_tls_groups
                     ):
                         conn.close()
                         conn = None
@@ -2606,6 +2700,7 @@ class Http:
                         if connection_type is HTTPSConnectionWithTimeout:
                             extra_https_kwargs["enable_http2"] = should_h2
                             extra_https_kwargs["pool_maxsize"] = self.pool_maxsize
+                            extra_https_kwargs["tls_groups"] = self.tls_groups
                         if certs:
                             conn = self.connections[conn_key] = connection_type(
                                 authority,

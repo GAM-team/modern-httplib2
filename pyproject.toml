@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "modern-httplib2"
-version = "1.32.1-2"
+version = "1.32.1-3"
 description = "A modern drop-in replacement for httplib2 powered by httpcore and h2"
 readme = "README.md"
 license = "Apache-2.0 AND MIT"

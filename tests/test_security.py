@@ -45,7 +45,7 @@ except ImportError:
 
 
 @contextlib.contextmanager
-def _h2_tls_server(max_tls_version=None, certfile=None, keyfile=None):
+def _h2_tls_server(max_tls_version=None, certfile=None, keyfile=None, server_groups=None):
     """Minimal TLS + HTTP/2 server that records request headers and responds 200 OK."""
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_ctx.load_cert_chain(
@@ -55,6 +55,12 @@ def _h2_tls_server(max_tls_version=None, certfile=None, keyfile=None):
     server_ctx.set_alpn_protocols(["h2", "http/1.1"])
     if max_tls_version is not None:
         server_ctx.maximum_version = max_tls_version
+    if server_groups is not None:
+        if hasattr(server_ctx, "set_groups"):
+            server_ctx.set_groups(server_groups)
+        else:
+            legacy_map = {"P-256": "prime256v1", "P-384": "secp384r1", "P-521": "secp521r1"}
+            server_ctx.set_ecdh_curve(legacy_map.get(server_groups, server_groups))
 
     srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -366,6 +372,234 @@ def test_ipv6_bracket_stripped_with_explicit_port():
     assert conn_http.host == "::1"
     conn_https = httplib2.HTTPSConnectionWithTimeout("[::1]", port=8443, ca_certs=tests.CA_CERTS)
     assert conn_https.host == "::1"
+
+
+def test_tls_groups_normalization_and_precedence(monkeypatch):
+    """Verify tls_groups normalization (str/list/tuple), global/attribute/env resolution,
+    per-instance overrides, and legacy HTTPSConnectionWithTimeout subclass compatibility.
+    """
+    orig_tls_groups = httplib2.TLS_GROUPS
+    orig_http_groups = httplib2.Http.tls_groups
+    orig_conn_groups = httplib2.HTTPSConnectionWithTimeout.tls_groups
+    monkeypatch.delenv("MODERN_HTTPLIB2_TLS_GROUPS", raising=False)
+    monkeypatch.delenv("HTTPLIB2_TLS_GROUPS", raising=False)
+
+    try:
+        httplib2.set_tls_groups(None)
+        c_default = httplib2.HTTPSConnectionWithTimeout("localhost", ca_certs=tests.CA_CERTS)
+        assert c_default.tls_groups is None
+
+        c_list = httplib2.HTTPSConnectionWithTimeout(
+            "localhost", ca_certs=tests.CA_CERTS, tls_groups=["  P-256 "]
+        )
+        assert c_list.tls_groups == "P-256"
+
+        # Env var resolution (HTTPLIB2_TLS_GROUPS and MODERN_HTTPLIB2_TLS_GROUPS precedence)
+        monkeypatch.setenv("HTTPLIB2_TLS_GROUPS", "P-384")
+        c_env = httplib2.HTTPSConnectionWithTimeout("localhost", ca_certs=tests.CA_CERTS)
+        assert c_env.tls_groups == "P-384"
+
+        monkeypatch.setenv("MODERN_HTTPLIB2_TLS_GROUPS", "P-256")
+        c_env2 = httplib2.HTTPSConnectionWithTimeout("localhost", ca_certs=tests.CA_CERTS)
+        assert c_env2.tls_groups == "P-256"
+
+        # Per-instance empty string clears global/env default
+        c_clear = httplib2.HTTPSConnectionWithTimeout(
+            "localhost", ca_certs=tests.CA_CERTS, tls_groups=""
+        )
+        assert c_clear.tls_groups is None
+
+        # set_tls_groups() helper and reset
+        httplib2.set_tls_groups(("P-384",))
+        assert httplib2.TLS_GROUPS == "P-384"
+        assert httplib2.Http.tls_groups == "P-384"
+        assert httplib2.HTTPSConnectionWithTimeout.tls_groups == "P-384"
+        httplib2.set_tls_groups(None)
+        monkeypatch.delenv("MODERN_HTTPLIB2_TLS_GROUPS", raising=False)
+        monkeypatch.delenv("HTTPLIB2_TLS_GROUPS", raising=False)
+
+        # Custom HTTPSConnectionWithTimeout subclass without tls_groups parameter remains compatible
+        class CustomLegacyHTTPSConnection(httplib2.HTTPSConnectionWithTimeout):
+            def __init__(
+                self,
+                host,
+                port=None,
+                key_file=None,
+                cert_file=None,
+                timeout=None,
+                proxy_info=None,
+                ca_certs=None,
+                disable_ssl_certificate_validation=False,
+                tls_maximum_version=None,
+                tls_minimum_version=None,
+                key_password=None,
+            ):
+                super().__init__(
+                    host,
+                    port=port,
+                    key_file=key_file,
+                    cert_file=cert_file,
+                    timeout=timeout,
+                    proxy_info=proxy_info,
+                    ca_certs=ca_certs,
+                    disable_ssl_certificate_validation=disable_ssl_certificate_validation,
+                    tls_maximum_version=tls_maximum_version,
+                    tls_minimum_version=tls_minimum_version,
+                    key_password=key_password,
+                )
+
+        with _h2_tls_server() as (uri, _, _):
+            h = httplib2.Http(ca_certs=tests.CA_CERTS, tls_groups="P-256")
+            resp, content = h.request(uri, "GET", connection_type=CustomLegacyHTTPSConnection)
+            assert resp.status == 200
+            assert content == b"ok"
+            h.close()
+    finally:
+        httplib2.TLS_GROUPS = orig_tls_groups
+        httplib2.Http.tls_groups = orig_http_groups
+        httplib2.HTTPSConnectionWithTimeout.tls_groups = orig_conn_groups
+
+
+def test_tls_groups_invalid_group_raises_ssl_error():
+    """Passing an unrecognized TLS group name must raise ssl.SSLError."""
+    with pytest.raises(ssl.SSLError):
+        httplib2.HTTPSConnectionWithTimeout(
+            "localhost",
+            ca_certs=tests.CA_CERTS,
+            tls_groups="NOT_A_VALID_TLS_GROUP_NAME_999",
+        )
+
+    probe_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if not hasattr(probe_ctx, "set_groups"):
+        with pytest.raises(NotImplementedError):
+            httplib2.HTTPSConnectionWithTimeout(
+                "localhost",
+                ca_certs=tests.CA_CERTS,
+                tls_groups="X25519:P-256",
+            )
+        with pytest.raises(NotImplementedError):
+            httplib2.HTTPSConnectionWithTimeout(
+                "localhost",
+                ca_certs=tests.CA_CERTS,
+                tls_groups="X25519MLKEM768",
+            )
+
+
+def test_e2e_tls_groups_classical_negotiation_and_pool_invalidation():
+    """E2E: Configuring tls_groups negotiates that group over HTTP/2, mutating h.tls_groups
+    invalidates pooled connections, and group mismatch fails without HTTP/1.1 auto-downgrade.
+    """
+    httplib2.DOWNGRADED_HOSTS.clear()
+    with _h2_tls_server(server_groups="P-256") as (uri, port, _):
+        h = httplib2.Http(ca_certs=tests.CA_CERTS, tls_groups="P-256")
+        try:
+            resp, content = h.request(uri, "GET")
+            assert resp.status == 200
+            assert resp.version == 20
+            assert content == b"ok"
+
+            conn = h.connections[f"https:localhost:{port}"]
+            if hasattr(conn.sock, "group"):
+                with contextlib.suppress(NotImplementedError):
+                    assert conn.sock.group() in ("P-256", "secp256r1", "prime256v1")
+
+            # Mutating tls_groups on the same Http instance must invalidate the cached P-256 pool
+            # and fail handshake against the P-256-only server without downgrading to HTTP/1.1.
+            h.tls_groups = "P-384"
+            with pytest.raises(ssl.SSLError):
+                h.request(uri, "GET")
+            assert f"localhost:{port}" not in httplib2.DOWNGRADED_HOSTS
+            assert "localhost" not in httplib2.DOWNGRADED_HOSTS
+            assert f"localhost:{port}" not in h._http2_downgraded_hosts
+        finally:
+            h.close()
+
+
+def test_e2e_tls_groups_module_attribute_drop_out_style(monkeypatch):
+    """E2E: Setting module-level httplib2.TLS_GROUPS (drop-out compatible style) propagates
+    to plain Http() instances and invalidates pooled connections when changed.
+    """
+    orig_tls_groups = httplib2.TLS_GROUPS
+    orig_http_groups = httplib2.Http.tls_groups
+    orig_conn_groups = httplib2.HTTPSConnectionWithTimeout.tls_groups
+    monkeypatch.delenv("MODERN_HTTPLIB2_TLS_GROUPS", raising=False)
+    monkeypatch.delenv("HTTPLIB2_TLS_GROUPS", raising=False)
+
+    try:
+        httplib2.set_tls_groups(None)
+        httplib2.TLS_GROUPS = "P-384"
+        with _h2_tls_server(server_groups="P-384") as (uri, _, _):
+            h = httplib2.Http(ca_certs=tests.CA_CERTS)
+            try:
+                resp, content = h.request(uri, "GET")
+                assert resp.status == 200
+                assert resp.version == 20
+                assert content == b"ok"
+
+                # Changing module-level TLS_GROUPS invalidates cached connection on next request
+                httplib2.TLS_GROUPS = "P-256"
+                with pytest.raises(ssl.SSLError):
+                    h.request(uri, "GET")
+            finally:
+                h.close()
+    finally:
+        httplib2.TLS_GROUPS = orig_tls_groups
+        httplib2.Http.tls_groups = orig_http_groups
+        httplib2.HTTPSConnectionWithTimeout.tls_groups = orig_conn_groups
+
+
+def test_e2e_tls_groups_post_quantum_mlkem_http2():
+    """E2E: Verify post-quantum key exchange (X25519MLKEM768 and MLKEM1024) over multiplexed
+    HTTP/2 connections and fail-closed rejection against classical-only servers on Python 3.15+.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    probe_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if not hasattr(probe_ctx, "set_groups"):
+        pytest.skip("SSLContext.set_groups requires Python 3.15+")
+
+    supported_pq_groups = []
+    for pq_group in ("X25519MLKEM768", "MLKEM1024"):
+        try:
+            test_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            test_ctx.set_groups(pq_group)
+            supported_pq_groups.append(pq_group)
+        except ssl.SSLError:
+            pass
+
+    if not supported_pq_groups:
+        pytest.skip(f"SSL backend ({ssl.OPENSSL_VERSION}) does not support ML-KEM groups")
+
+    for pq_group in supported_pq_groups:
+        with _h2_tls_server(server_groups=pq_group) as (uri, port, _):
+            h = httplib2.Http(ca_certs=tests.CA_CERTS, tls_groups=[pq_group])
+            try:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    results = list(pool.map(lambda _: h.request(uri, "GET"), range(8)))
+                for resp, body in results:
+                    assert resp.status == 200
+                    assert resp.version == 20
+                    assert body == b"ok"
+
+                conn = h.connections[f"https:localhost:{port}"]
+                if hasattr(conn.sock, "group"):
+                    with contextlib.suppress(NotImplementedError):
+                        assert conn.sock.group() == pq_group
+            finally:
+                h.close()
+
+    # Strict PQC client must reject a classical-only server without HTTP/1.1 downgrade
+    httplib2.DOWNGRADED_HOSTS.clear()
+    strict_pq = supported_pq_groups[0]
+    with _h2_tls_server(server_groups="X25519:P-256") as (uri, port, _):
+        h_strict = httplib2.Http(ca_certs=tests.CA_CERTS, tls_groups=strict_pq)
+        try:
+            with pytest.raises(ssl.SSLError):
+                h_strict.request(uri, "GET")
+            assert f"localhost:{port}" not in httplib2.DOWNGRADED_HOSTS
+            assert "localhost" not in httplib2.DOWNGRADED_HOSTS
+        finally:
+            h_strict.close()
 
 
 # ---------------------------------------------------------------------------

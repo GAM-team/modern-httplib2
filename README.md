@@ -121,7 +121,30 @@ resp, content = http_v1.request("https://example.com")
 assert resp.version == 11
 ```
 
-### 4. Using with `google-auth-httplib2`
+### 4. Configuring TLS Key-Exchange & Post-Quantum (ML-KEM) Groups
+
+On Python 3.15+ (with BoringSSL or OpenSSL 3.5+), `modern-httplib2` supports configuring allowed TLS key-exchange groups (such as post-quantum `X25519MLKEM768` / `MLKEM1024` or classical `X25519:P-256:P-384`) per instance, globally, or via environment variables:
+
+```python
+import httplib2
+
+# Per-instance configuration (accepts colon-separated string or list/tuple):
+http_pq = httplib2.Http(tls_groups="X25519MLKEM768")
+http_cnsa = httplib2.Http(tls_groups="MLKEM1024")
+http_classic = httplib2.Http(tls_groups=["X25519", "P-256", "P-384"])
+
+# Process-wide configuration (also supports drop-out safe httplib2.TLS_GROUPS = "..."):
+httplib2.set_tls_groups("X25519MLKEM768")
+```
+
+Or via environment variable (zero code change):
+```bash
+export MODERN_HTTPLIB2_TLS_GROUPS="X25519MLKEM768"
+# or
+export HTTPLIB2_TLS_GROUPS="X25519MLKEM768"
+```
+
+### 5. Using with `google-auth-httplib2`
 
 ```python
 import google.auth
