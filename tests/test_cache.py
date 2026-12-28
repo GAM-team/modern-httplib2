@@ -449,6 +449,52 @@ def test_expiration_model_date_and_expires():
     assert httplib2._entry_disposition(response_headers, {}) == "STALE"
 
 
+@pytest.mark.parametrize(
+    "date",
+    [
+        "",
+        "not a date",
+        "Fri, 01 NotAMonth 2024 00:00:00 GMT",
+        "Fri, 99 Jan 2024 99:99:99 GMT",
+    ],
+)
+def test_invalid_cache_date_is_stale(date):
+    headers = {"date": date, "cache-control": "max-age=3600"}
+    assert httplib2._entry_disposition(headers, {}) == "STALE"
+
+
+def test_valid_cache_date_still_allows_fresh_response(monkeypatch):
+    now = 1700000000
+    monkeypatch.setattr(httplib2.time, "time", lambda: now)
+    headers = {
+        "date": email.utils.formatdate(now - 10, usegmt=True),
+        "cache-control": "max-age=3600",
+    }
+    assert httplib2._entry_disposition(headers, {}) == "FRESH"
+
+
+def test_e2e_malformed_cache_date_refetches_without_crashing():
+    http = httplib2.Http(cache=tests.get_cache_path())
+    raw_resp = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Date: not-a-valid-date\r\n"
+        b"Cache-Control: max-age=3600\r\n"
+        b"Content-Length: 11\r\n\r\n"
+        b"cached-body"
+    )
+    with tests.server_const_bytes(raw_resp, request_count=2) as uri:
+        r1, b1 = http.request(uri, "GET")
+        assert r1.status == 200
+        assert not r1.fromcache
+        assert b1 == b"cached-body"
+
+        r2, b2 = http.request(uri, "GET")
+        assert r2.status == 200
+        assert not r2.fromcache
+        assert b2 == b"cached-body"
+    http.close()
+
+
 # TODO: Repeat all cache tests with memcache. pytest.mark.parametrize
 # cache = memcache.Client(['127.0.0.1:11211'], debug=0)
 # #cache = memcache.Client(['10.0.0.4:11211'], debug=1)

@@ -83,10 +83,12 @@ with ThreadPoolExecutor(max_workers=8) as pool:
 HTTP/2 over TLS is enabled by default (`enable_http2=True`). For environments where corporate firewalls, deep packet inspection (DPI) middleboxes, or legacy proxies reject, reset, or misbehave with HTTP/2 traffic, `modern-httplib2` provides multiple ways to force HTTP/1.1:
 
 #### Automatic Firewall Fallback (Enabled by Default)
-By default (`auto_downgrade_http2=True`), if an HTTP/2 connection fails due to a network or protocol reset (e.g. proxy RST on HTTP/2 preface, stream errors, or closed connections), `modern-httplib2` will:
+By default (`auto_downgrade_http2=True`), if an initial HTTP/2 connection fails before HTTP/2 is established (e.g. proxy RST on the HTTP/2 preface or protocol errors from incompatible middleboxes), or if a server explicitly signals `HTTP_1_1_REQUIRED`, `modern-httplib2` will:
 1. Automatically downgrade the connection to HTTP/1.1.
 2. Remember that host for subsequent requests in the session.
 3. Transparently retry the request without raising an exception to the caller.
+
+Once HTTP/2 has succeeded on an authority, routine mid-session `GOAWAY` connection rotations (e.g. Google Frontend) and transient stream resets reconnect over HTTP/2 without downgrading to HTTP/1.1.
 
 #### Global / Application-Wide Toggle
 Disable HTTP/2 globally in your application (for example, when a user sets `force_http11 = true` in their configuration file):

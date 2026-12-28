@@ -89,6 +89,7 @@ try:
     from httpcore._synchronization import Semaphore as _HttpcoreSemaphore
     from httpcore._utils import is_socket_readable as _is_socket_readable
     import h2.connection as _h2_connection
+    import h2.errors as _h2_errors
     import h2.events as _h2_events
     import h2.exceptions as _h2_exceptions
 finally:
@@ -181,8 +182,9 @@ AUTO_DOWNGRADE_HTTP2 = _env_bool(
     _env_bool("HTTPLIB2_AUTO_DOWNGRADE", True),
 )
 
-# Thread-safe set of hosts (authorities) that have been downgraded to HTTP/1.1
+# Thread-safe sets of hosts (authorities) downgraded to HTTP/1.1 or verified on HTTP/2
 DOWNGRADED_HOSTS = set()
+HTTP2_VERIFIED_HOSTS = set()
 _DOWNGRADE_LOCK = threading.Lock()
 
 
@@ -227,6 +229,7 @@ def reset_downgraded_hosts():
     """Reset the set of hosts that were automatically downgraded to HTTP/1.1."""
     with _DOWNGRADE_LOCK:
         DOWNGRADED_HOSTS.clear()
+        HTTP2_VERIFIED_HOSTS.clear()
 
 
 def _normalize_tls_groups(groups):
@@ -536,7 +539,10 @@ def _entry_disposition(response_headers, request_headers):
     elif "only-if-cached" in cc:
         retval = "FRESH"
     elif "date" in response_headers:
-        date = calendar.timegm(email.utils.parsedate_tz(response_headers["date"]))
+        try:
+            date = calendar.timegm(email.utils.parsedate_tz(response_headers["date"]))
+        except (TypeError, ValueError, OverflowError):
+            return "STALE"
         now = time.time()
         current_age = max(0, now - date)
         if "max-age" in cc_response:
@@ -549,7 +555,10 @@ def _entry_disposition(response_headers, request_headers):
             if None == expires:
                 freshness_lifetime = 0
             else:
-                freshness_lifetime = max(0, calendar.timegm(expires) - date)
+                try:
+                    freshness_lifetime = max(0, calendar.timegm(expires) - date)
+                except (TypeError, ValueError, OverflowError):
+                    freshness_lifetime = 0
         else:
             freshness_lifetime = 0
         if "max-age" in cc:
@@ -942,6 +951,41 @@ def proxy_info_from_url(url, method="http", noproxy=None):
     return pi
 
 
+def _extract_h2_event(exc):
+    """Extract an underlying h2 ConnectionTerminated or StreamReset event from an exception chain."""
+    seen = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (_h2_events.ConnectionTerminated, _h2_events.StreamReset)):
+            return cur
+        ev = getattr(cur, "_h2_event", None)
+        if isinstance(ev, (_h2_events.ConnectionTerminated, _h2_events.StreamReset)):
+            return ev
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, (_h2_events.ConnectionTerminated, _h2_events.StreamReset)):
+                return arg
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return None
+
+
+def _is_h2_http11_required(exc):
+    """Return True if the remote HTTP/2 peer explicitly requested HTTP/1.1 (RFC 9113 HTTP_1_1_REQUIRED)."""
+    ev = _extract_h2_event(exc)
+    return (
+        isinstance(ev, (_h2_events.ConnectionTerminated, _h2_events.StreamReset))
+        and ev.error_code == _h2_errors.ErrorCodes.HTTP_1_1_REQUIRED
+    )
+
+
+def _is_graceful_h2_goaway(event):
+    """Return True if event is a graceful GOAWAY allowing unprocessed streams to replay on a new H2 connection."""
+    return (
+        isinstance(event, _h2_events.ConnectionTerminated)
+        and event.error_code in (_h2_errors.ErrorCodes.NO_ERROR, _h2_errors.ErrorCodes.REFUSED_STREAM)
+    )
+
+
 def _unwrap_httpcore_exception(exc):
     """Translate httpcore/httpx exceptions into the stdlib/socket/http.client exceptions
     expected by httplib2 callers and _conn_request retry logic.
@@ -959,6 +1003,9 @@ def _unwrap_httpcore_exception(exc):
     ):
         return exc
 
+    h2_event = _extract_h2_event(exc)
+    h2_goaway_closed = getattr(exc, "_h2_goaway_closed", False)
+
     cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
     if isinstance(
         cause,
@@ -972,6 +1019,12 @@ def _unwrap_httpcore_exception(exc):
             OSError,
         ),
     ):
+        if h2_event is not None:
+            with contextlib.suppress(Exception):
+                cause._h2_event = h2_event
+        if h2_goaway_closed:
+            with contextlib.suppress(Exception):
+                cause._h2_goaway_closed = True
         return cause
 
     if isinstance(exc, _HttpcoreTimeoutException):
@@ -980,14 +1033,28 @@ def _unwrap_httpcore_exception(exc):
     if isinstance(exc, _HttpcoreRemoteProtocolError):
         msg = str(exc)
         if "Server disconnected" in msg or "ConnectionClosed" in msg:
-            return http.client.RemoteDisconnected(msg)
-        return http.client.BadStatusLine(msg)
+            unwrapped = http.client.RemoteDisconnected(msg)
+        else:
+            unwrapped = http.client.BadStatusLine(msg)
+        if h2_event is not None:
+            unwrapped._h2_event = h2_event
+        if h2_goaway_closed:
+            unwrapped._h2_goaway_closed = True
+        return unwrapped
 
     if isinstance(exc, (_HttpcoreLocalProtocolError, _HttpcoreProtocolError)):
-        return http.client.HTTPException(str(exc))
+        unwrapped = http.client.HTTPException(str(exc))
+        if h2_event is not None:
+            unwrapped._h2_event = h2_event
+        if h2_goaway_closed:
+            unwrapped._h2_goaway_closed = True
+        return unwrapped
 
     if isinstance(exc, (_HttpcoreConnectError, _HttpcoreReadError, _HttpcoreWriteError, _HttpcoreProxyError)):
-        return OSError(str(exc))
+        unwrapped = OSError(str(exc))
+        if h2_event is not None:
+            unwrapped._h2_event = h2_event
+        return unwrapped
 
     return exc
 
@@ -1021,12 +1088,48 @@ def _is_cert_verification_error(exc):
     return any(term in msg for term in non_downgrade_ssl_terms)
 
 
+def _is_client_validation_error(exc):
+    """Return True for deterministic caller input validation errors that should neither retry nor downgrade."""
+    if isinstance(exc, (http.client.InvalidURL, _InvalidHeader)):
+        return True
+    if isinstance(exc, http.client.HTTPException):
+        msg = str(exc)
+        if msg.startswith(("Invalid header ", "Illegal HTTP/2 pseudo-header")):
+            return True
+    return False
+
+
 def _should_downgrade_on_error(exc):
-    """Determine whether an error on an HTTP/2 connection warrants automatic fallback to HTTP/1.1."""
-    if _is_cert_verification_error(exc):
+    """Determine whether an error on an unestablished HTTP/2 connection warrants automatic fallback to HTTP/1.1."""
+    if _is_cert_verification_error(exc) or _is_client_validation_error(exc):
         return False
     if isinstance(exc, (socket.timeout, socket.gaierror, ConnectionRefusedError)):
         return False
+
+    h2_event = _extract_h2_event(exc)
+    if isinstance(h2_event, _h2_events.ConnectionTerminated):
+        if h2_event.error_code in (
+            _h2_errors.ErrorCodes.NO_ERROR,
+            _h2_errors.ErrorCodes.ENHANCE_YOUR_CALM,
+            _h2_errors.ErrorCodes.INADEQUATE_SECURITY,
+        ):
+            return False
+        return True
+    if isinstance(h2_event, _h2_events.StreamReset):
+        if h2_event.error_code == _h2_errors.ErrorCodes.HTTP_1_1_REQUIRED:
+            return True
+        if h2_event.error_code in (
+            _h2_errors.ErrorCodes.NO_ERROR,
+            _h2_errors.ErrorCodes.REFUSED_STREAM,
+            _h2_errors.ErrorCodes.CANCEL,
+            _h2_errors.ErrorCodes.ENHANCE_YOUR_CALM,
+            _h2_errors.ErrorCodes.INADEQUATE_SECURITY,
+        ):
+            return False
+        return True
+    if getattr(exc, "_h2_goaway_closed", False):
+        return False
+
     if isinstance(
         exc,
         (
@@ -1105,21 +1208,7 @@ class _Httplib2SyncStream(_HttpcoreNetworkStream):
         if isinstance(sock, ssl.SSLSocket):
             deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
             while True:
-                with self._ssl_lock:
-                    if self._sock is None:
-                        return b""
-                    has_pending = sock.pending() > 0
-                if not has_pending:
-                    if deadline is not None:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            self._timed_out = True
-                            raise TimeoutError("timed out")
-                    else:
-                        remaining = None
-                    if not _wait_socket(sock, for_write=False, timeout=remaining):
-                        self._timed_out = True
-                        raise TimeoutError("timed out")
+                want_write = False
                 with self._ssl_lock:
                     if self._sock is None:
                         return b""
@@ -1127,9 +1216,9 @@ class _Httplib2SyncStream(_HttpcoreNetworkStream):
                         sock.settimeout(0.0)
                         return sock.recv(max_bytes)
                     except (ssl.SSLWantReadError, BlockingIOError):
-                        continue
+                        want_write = False
                     except ssl.SSLWantWriteError:
-                        pass
+                        want_write = True
                     except TimeoutError:
                         self._timed_out = True
                         raise
@@ -1141,11 +1230,10 @@ class _Httplib2SyncStream(_HttpcoreNetworkStream):
                     if remaining <= 0:
                         self._timed_out = True
                         raise TimeoutError("timed out")
+                    wait_slice = min(remaining, 0.05)
                 else:
-                    remaining = None
-                if not _wait_socket(sock, for_write=True, timeout=remaining):
-                    self._timed_out = True
-                    raise TimeoutError("timed out")
+                    wait_slice = 0.05
+                _wait_socket(sock, for_write=want_write, timeout=wait_slice)
         try:
             sock.settimeout(eff_timeout)
             return sock.recv(max_bytes)
@@ -1337,12 +1425,17 @@ class _Httplib2NetworkBackend(_HttpcoreNetworkBackend):
         return stream
 
 
+_MAX_H2_WIRE_RETRIES = 4
+_MAX_H2_ROTATION_RETRIES = 16
+
+
 class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
     """High-concurrency thread-safe HTTP/2 connection subclass for httpcore.
 
     Unlocks all local concurrent streams immediately on the initial connection flight,
-    strips HTTP/1.1 connection-specific headers forbidden by RFC 9113, and serializes
-    all h2 state machine mutations across concurrent worker threads.
+    strips HTTP/1.1 connection-specific headers forbidden by RFC 9113, supports RFC 9113
+    graceful GOAWAY draining without aborting in-flight streams, and serializes all h2
+    state machine mutations across concurrent worker threads.
     """
 
     _FORBIDDEN_H2_HEADERS = frozenset(
@@ -1359,11 +1452,47 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._write_lock = threading.RLock()
+        self._raw_recv_buf = bytearray()
+        self._raw_framing_disabled = False
+
+    def _raise_wire_retry_or_protocol_error(
+        self, request: _HttpcoreRequest, event, *, stream_id: int | None = None
+    ) -> None:
+        if stream_id is not None and stream_id > 1:
+            rot_retries = request.extensions.get("_h2_rotation_retries", 0) + 1
+            request.extensions["_h2_rotation_retries"] = rot_retries
+            if rot_retries <= _MAX_H2_ROTATION_RETRIES:
+                self._request_count -= 1
+                raise httpcore.ConnectionNotAvailable()
+        else:
+            wire_retries = request.extensions.get("_h2_wire_retries", 0) + 1
+            request.extensions["_h2_wire_retries"] = wire_retries
+            if wire_retries <= _MAX_H2_WIRE_RETRIES:
+                self._request_count -= 1
+                raise httpcore.ConnectionNotAvailable()
+        if isinstance(event, BaseException) and not isinstance(
+            event, (_h2_events.ConnectionTerminated, _h2_events.StreamReset)
+        ):
+            raise event
+        raise _HttpcoreRemoteProtocolError(event)
+
+    def is_available(self) -> bool:
+        return (
+            self._state != _HttpcoreHTTPConnectionState.CLOSED
+            and not self._connection_error
+            and self._connection_terminated is None
+            and not self._used_all_stream_ids
+            and not (
+                self._h2_state.state_machine.state
+                == _h2_connection.ConnectionState.CLOSED
+            )
+        )
 
     def handle_request(self, request: _HttpcoreRequest) -> _HttpcoreResponse:
         with self._state_lock:
             if self._state in (_HttpcoreHTTPConnectionState.ACTIVE, _HttpcoreHTTPConnectionState.IDLE):
                 self._request_count += 1
+                self._expire_at = None
                 self._state = _HttpcoreHTTPConnectionState.ACTIVE
             else:
                 raise httpcore.ConnectionNotAvailable()
@@ -1387,10 +1516,14 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
                 if (
                     self._state == _HttpcoreHTTPConnectionState.CLOSED
                     or self._connection_error
-                    or self._connection_terminated
+                    or self._connection_terminated is not None
+                    or self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED
                 ):
                     self._request_count -= 1
                     self._max_streams_semaphore.release()
+                    with self._state_lock:
+                        if not self._events:
+                            self.close()
                     raise httpcore.ConnectionNotAvailable()
                 try:
                     stream_id = self._h2_state.get_next_available_stream_id()
@@ -1399,11 +1532,54 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
                     self._used_all_stream_ids = True
                     self._request_count -= 1
                     self._max_streams_semaphore.release()
+                    with self._state_lock:
+                        if not self._events:
+                            self.close()
                     raise httpcore.ConnectionNotAvailable()
-                self._send_request_headers(request=request, stream_id=stream_id)
+                try:
+                    self._send_request_headers(request=request, stream_id=stream_id)
+                except (_HttpcoreWriteError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as write_exc:
+                    self._connection_error = True
+                    if stream_id > 1:
+                        self._raise_wire_retry_or_protocol_error(request, write_exc, stream_id=stream_id)
+                    raise
 
             self._send_request_body(request=request, stream_id=stream_id)
-            status, headers = self._receive_response(request=request, stream_id=stream_id)
+            try:
+                status, headers = self._receive_response(request=request, stream_id=stream_id)
+            except (
+                _HttpcoreReadError,
+                _HttpcoreWriteError,
+                _HttpcoreRemoteProtocolError,
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+            ) as recv_exc:
+                if (
+                    self._connection_terminated is not None
+                    and self._connection_terminated.last_stream_id is not None
+                    and stream_id > self._connection_terminated.last_stream_id
+                    and _is_graceful_h2_goaway(self._connection_terminated)
+                ):
+                    self._raise_wire_retry_or_protocol_error(
+                        request, self._connection_terminated, stream_id=stream_id
+                    )
+                if stream_id > 1 and request.method in (
+                    b"GET",
+                    b"HEAD",
+                    b"OPTIONS",
+                    b"TRACE",
+                    b"PUT",
+                    b"DELETE",
+                ):
+                    h2_ev = _extract_h2_event(recv_exc)
+                    if h2_ev is None or _is_graceful_h2_goaway(h2_ev):
+                        if h2_ev is None:
+                            self._connection_error = True
+                        self._raise_wire_retry_or_protocol_error(
+                            request, h2_ev or recv_exc, stream_id=stream_id
+                        )
+                raise
             return _HttpcoreResponse(
                 status=status,
                 headers=headers,
@@ -1418,8 +1594,22 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
             if stream_id is not None:
                 self._response_closed(stream_id=stream_id)
             if isinstance(exc, _h2_exceptions.ProtocolError):
-                if self._connection_terminated:
+                if self._connection_terminated is not None:
+                    last_stream_id = self._connection_terminated.last_stream_id
+                    if (
+                        stream_id is not None
+                        and last_stream_id is not None
+                        and stream_id > last_stream_id
+                        and _is_graceful_h2_goaway(self._connection_terminated)
+                    ):
+                        self._raise_wire_retry_or_protocol_error(
+                            request, self._connection_terminated, stream_id=stream_id
+                        )
                     raise _HttpcoreRemoteProtocolError(self._connection_terminated)
+                if self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED:
+                    err = _HttpcoreRemoteProtocolError("Server closed HTTP/2 connection (GOAWAY)")
+                    err._h2_goaway_closed = True
+                    raise err
                 raise _HttpcoreLocalProtocolError(exc)
             raise
 
@@ -1465,32 +1655,157 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
             self._send_stream_data(request, stream_id, data)
         self._send_end_stream(request, stream_id)
 
+    def _check_stream_send_allowed(self, request: _HttpcoreRequest, stream_id: int) -> None:
+        if self._connection_terminated is not None:
+            if self._connection_terminated.error_code != _h2_errors.ErrorCodes.NO_ERROR:
+                raise _HttpcoreRemoteProtocolError(self._connection_terminated)
+            last_stream_id = self._connection_terminated.last_stream_id
+            if last_stream_id is not None and stream_id > last_stream_id:
+                self._raise_wire_retry_or_protocol_error(
+                    request, self._connection_terminated, stream_id=stream_id
+                )
+        if (
+            self._state == _HttpcoreHTTPConnectionState.CLOSED
+            or self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED
+        ):
+            if self._connection_terminated is not None:
+                raise _HttpcoreRemoteProtocolError(self._connection_terminated)
+            err = _HttpcoreRemoteProtocolError("Server disconnected")
+            err._h2_goaway_closed = True
+            raise err
+
     def _send_stream_data(self, request: _HttpcoreRequest, stream_id: int, data: bytes) -> None:
         while data:
             max_flow = self._wait_for_outgoing_flow(request, stream_id)
             chunk_size = min(len(data), max_flow)
             chunk, data = data[:chunk_size], data[chunk_size:]
             with self._write_lock:
-                self._h2_state.send_data(stream_id, chunk)
-                self._write_outgoing_data(request)
+                self._check_stream_send_allowed(request, stream_id)
+                try:
+                    self._h2_state.send_data(stream_id, chunk)
+                    self._write_outgoing_data(request)
+                except (_HttpcoreWriteError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as write_exc:
+                    self._connection_error = True
+                    if (
+                        self._connection_terminated is not None
+                        and self._connection_terminated.last_stream_id is not None
+                        and stream_id > self._connection_terminated.last_stream_id
+                        and _is_graceful_h2_goaway(self._connection_terminated)
+                    ):
+                        self._raise_wire_retry_or_protocol_error(
+                            request, self._connection_terminated, stream_id=stream_id
+                        )
+                    raise write_exc
 
     def _send_end_stream(self, request: _HttpcoreRequest, stream_id: int) -> None:
         with self._write_lock:
-            self._h2_state.end_stream(stream_id)
-            self._write_outgoing_data(request)
+            self._check_stream_send_allowed(request, stream_id)
+            try:
+                self._h2_state.end_stream(stream_id)
+                self._write_outgoing_data(request)
+            except (_HttpcoreWriteError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as write_exc:
+                self._connection_error = True
+                if (
+                    self._connection_terminated is not None
+                    and self._connection_terminated.last_stream_id is not None
+                    and stream_id > self._connection_terminated.last_stream_id
+                    and _is_graceful_h2_goaway(self._connection_terminated)
+                ):
+                    self._raise_wire_retry_or_protocol_error(
+                        request, self._connection_terminated, stream_id=stream_id
+                    )
+                raise write_exc
 
     def _wait_for_outgoing_flow(self, request: _HttpcoreRequest, stream_id: int) -> int:
         with self._write_lock:
+            self._check_stream_send_allowed(request, stream_id)
             local_flow = self._h2_state.local_flow_control_window(stream_id)
             max_frame_size = self._h2_state.max_outbound_frame_size
         flow = min(local_flow, max_frame_size)
         while flow == 0:
-            self._receive_events(request)
+            self._receive_events(request, stream_id=stream_id, wait_for_flow=True)
             with self._write_lock:
+                self._check_stream_send_allowed(request, stream_id)
                 local_flow = self._h2_state.local_flow_control_window(stream_id)
                 max_frame_size = self._h2_state.max_outbound_frame_size
             flow = min(local_flow, max_frame_size)
         return flow
+
+    def _receive_stream_event(self, request: _HttpcoreRequest, stream_id: int):
+        while not self._events.get(stream_id):
+            self._receive_events(request, stream_id)
+        event = self._events[stream_id].pop(0)
+        if isinstance(event, _h2_events.StreamReset):
+            if event.error_code == _h2_errors.ErrorCodes.REFUSED_STREAM:
+                self._raise_wire_retry_or_protocol_error(request, event, stream_id=stream_id)
+            raise _HttpcoreRemoteProtocolError(event)
+        return event
+
+    def _receive_events(
+        self,
+        request: _HttpcoreRequest,
+        stream_id: int | None = None,
+        *,
+        wait_for_flow: bool = False,
+    ) -> None:
+        with self._read_lock:
+            if wait_for_flow and stream_id is not None:
+                with self._write_lock:
+                    if (
+                        self._state != _HttpcoreHTTPConnectionState.CLOSED
+                        and self._h2_state.state_machine.state != _h2_connection.ConnectionState.CLOSED
+                        and stream_id in self._h2_state.streams
+                        and self._h2_state.local_flow_control_window(stream_id) > 0
+                    ):
+                        return
+            elif not wait_for_flow and stream_id is not None and self._events.get(stream_id):
+                return
+
+            if self._connection_terminated is not None:
+                last_stream_id = self._connection_terminated.last_stream_id
+                if (
+                    stream_id is not None
+                    and last_stream_id is not None
+                    and stream_id > last_stream_id
+                    and _is_graceful_h2_goaway(self._connection_terminated)
+                ):
+                    self._raise_wire_retry_or_protocol_error(
+                        request, self._connection_terminated, stream_id=stream_id
+                    )
+                if (
+                    self._connection_terminated.error_code != _h2_errors.ErrorCodes.NO_ERROR
+                    or self._connection_error
+                    or self._state == _HttpcoreHTTPConnectionState.CLOSED
+                    or self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED
+                ):
+                    raise _HttpcoreRemoteProtocolError(self._connection_terminated)
+
+            if wait_for_flow or stream_id is None or not self._events.get(stream_id):
+                events = self._read_incoming_data(request)
+                for event in events:
+                    if isinstance(event, _h2_events.RemoteSettingsChanged):
+                        with self._write_lock:
+                            self._receive_remote_settings_change(event)
+                    elif isinstance(
+                        event,
+                        (
+                            _h2_events.ResponseReceived,
+                            _h2_events.DataReceived,
+                            _h2_events.StreamEnded,
+                            _h2_events.StreamReset,
+                        ),
+                    ):
+                        if event.stream_id in self._events:
+                            self._events[event.stream_id].append(event)
+                    elif isinstance(event, _h2_events.ConnectionTerminated):
+                        self._connection_terminated = event
+
+        if self._h2_state.state_machine.state != _h2_connection.ConnectionState.CLOSED:
+            if self._connection_terminated is not None:
+                with contextlib.suppress(OSError, _HttpcoreWriteError, _h2_exceptions.ProtocolError):
+                    self._write_outgoing_data(request)
+            else:
+                self._write_outgoing_data(request)
 
     def _receive_response_body(self, request: _HttpcoreRequest, stream_id: int):
         while True:
@@ -1498,12 +1813,87 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
             if isinstance(event, _h2_events.DataReceived):
                 amount = event.flow_controlled_length
                 with self._write_lock:
-                    self._h2_state.acknowledge_received_data(amount, stream_id)
-                    with contextlib.suppress(OSError, _HttpcoreWriteError):
+                    with contextlib.suppress(_h2_exceptions.ProtocolError):
+                        self._h2_state.acknowledge_received_data(amount, stream_id)
+                    with contextlib.suppress(OSError, _HttpcoreWriteError, _h2_exceptions.ProtocolError):
                         self._write_outgoing_data(request)
                 yield event.data
             elif isinstance(event, _h2_events.StreamEnded):
                 break
+
+    def _parse_incoming_h2_data(self, data: bytes) -> list:
+        """Feed incoming HTTP/2 bytes into h2 while supporting RFC 9113 graceful GOAWAY draining.
+
+        python-hyper/h2 transitions its connection state machine directly to CLOSED upon
+        receiving any GOAWAY frame, raising ProtocolError if the server continues sending
+        HEADERS/DATA frames for draining streams with stream_id <= last_stream_id (as Google
+        Frontend routinely does during two-phase graceful GOAWAY rotation). Intercepting
+        graceful NO_ERROR GOAWAY frames at the 9-byte RFC 9113 frame boundary keeps _h2_state
+        open for in-flight draining streams while immediately marking the connection
+        terminated so new requests and streams > last_stream_id rotate to a fresh connection.
+        """
+        if self._raw_framing_disabled:
+            return self._h2_state.receive_data(data)
+
+        self._raw_recv_buf.extend(data)
+        events = []
+        max_frame_size = max(self._h2_state.max_inbound_frame_size, 16384)
+        passthrough = bytearray()
+
+        while len(self._raw_recv_buf) >= 9:
+            frame_len = int.from_bytes(self._raw_recv_buf[0:3], "big")
+            frame_type = self._raw_recv_buf[3]
+            if frame_len > max_frame_size:
+                self._raw_framing_disabled = True
+                passthrough.extend(self._raw_recv_buf)
+                self._raw_recv_buf.clear()
+                break
+
+            total_len = 9 + frame_len
+            if len(self._raw_recv_buf) < total_len:
+                break
+
+            frame_bytes = bytes(self._raw_recv_buf[:total_len])
+            del self._raw_recv_buf[:total_len]
+
+            if (
+                frame_type == 0x07
+                and frame_len >= 8
+                and not getattr(self._h2_state, "_header_frames", None)
+            ):
+                if passthrough:
+                    events.extend(self._h2_state.receive_data(bytes(passthrough)))
+                    passthrough.clear()
+
+                payload = frame_bytes[9:]
+                last_stream_id = int.from_bytes(payload[0:4], "big") & 0x7FFFFFFF
+                raw_err = int.from_bytes(payload[4:8], "big")
+                try:
+                    err_code = _h2_errors.ErrorCodes(raw_err)
+                except ValueError:
+                    err_code = raw_err
+
+                if err_code == _h2_errors.ErrorCodes.NO_ERROR and bool(self._events):
+                    term = _h2_events.ConnectionTerminated()
+                    term.error_code = err_code
+                    term.last_stream_id = last_stream_id
+                    term.additional_data = payload[8:] or None
+                    self._connection_terminated = term
+                    events.append(term)
+                else:
+                    events.extend(self._h2_state.receive_data(frame_bytes))
+                    for ev in events:
+                        if isinstance(ev, _h2_events.ConnectionTerminated):
+                            self._connection_terminated = ev
+                    self._raw_recv_buf.clear()
+                    break
+            else:
+                passthrough.extend(frame_bytes)
+
+        if passthrough:
+            events.extend(self._h2_state.receive_data(bytes(passthrough)))
+
+        return events
 
     def _read_incoming_data(self, request: _HttpcoreRequest):
         timeouts = request.extensions.get("timeout", {})
@@ -1512,24 +1902,84 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
         if self._read_exception is not None:
             raise self._read_exception
 
+        if self._state == _HttpcoreHTTPConnectionState.CLOSED:
+            if self._connection_terminated is not None:
+                raise _HttpcoreRemoteProtocolError(self._connection_terminated)
+            err = _HttpcoreRemoteProtocolError("Server disconnected")
+            err._h2_goaway_closed = True
+            raise err
+
         try:
             data = self._network_stream.read(self.READ_NUM_BYTES, timeout)
             if data == b"":
+                if self._connection_terminated is not None:
+                    raise _HttpcoreRemoteProtocolError(self._connection_terminated)
                 raise _HttpcoreRemoteProtocolError("Server disconnected")
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError) as exc:
+            if self._connection_terminated is not None:
+                err = _HttpcoreRemoteProtocolError(self._connection_terminated)
+                self._read_exception = err
+                self._connection_error = True
+                raise err from exc
+            self._read_exception = exc
+            self._connection_error = True
+            raise exc
         except Exception as exc:
             self._read_exception = exc
             self._connection_error = True
             raise exc
 
-        with self._write_lock:
-            events = self._h2_state.receive_data(data)
+        try:
+            with self._write_lock:
+                if (
+                    self._state == _HttpcoreHTTPConnectionState.CLOSED
+                    or self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED
+                ):
+                    if self._connection_terminated is not None:
+                        err = _HttpcoreRemoteProtocolError(self._connection_terminated)
+                    else:
+                        err = _HttpcoreRemoteProtocolError("Server disconnected")
+                        err._h2_goaway_closed = True
+                    self._read_exception = err
+                    self._connection_error = True
+                    raise err
+                events = self._parse_incoming_h2_data(data)
+        except _h2_exceptions.ProtocolError as exc:
+            if self._connection_terminated is not None:
+                err = _HttpcoreRemoteProtocolError(self._connection_terminated)
+            elif self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED:
+                err = _HttpcoreRemoteProtocolError("Server closed HTTP/2 connection (GOAWAY)")
+                err._h2_goaway_closed = True
+            else:
+                err = _HttpcoreRemoteProtocolError(exc)
+            self._read_exception = err
+            self._connection_error = True
+            raise err from exc
         return events
+
+    def _response_closed(self, stream_id: int) -> None:
+        self._max_streams_semaphore.release()
+        self._events.pop(stream_id, None)
+        with self._state_lock:
+            if (
+                self._connection_terminated is not None
+                or self._connection_error
+                or self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED
+            ) and not self._events:
+                self.close()
+            elif self._state == _HttpcoreHTTPConnectionState.ACTIVE and not self._events:
+                self._state = _HttpcoreHTTPConnectionState.IDLE
+                if self._keepalive_expiry is not None:
+                    self._expire_at = time.monotonic() + self._keepalive_expiry
+                if self._used_all_stream_ids:
+                    self.close()
 
     def close(self) -> None:
         with self._write_lock:
+            self._state = _HttpcoreHTTPConnectionState.CLOSED
+            self._raw_recv_buf.clear()
             with contextlib.suppress(Exception):
                 self._h2_state.close_connection()
-        self._state = _HttpcoreHTTPConnectionState.CLOSED
         self._network_stream.close()
 
 
@@ -1788,6 +2238,7 @@ class HTTPConnectionWithTimeout(http.client.HTTPConnection):
         self._last_sock = None
         self._local = threading.local()
         self._pool_maxsize = pool_maxsize
+        self._http2_established = False
 
         super().__init__(host, port=port, timeout=timeout)
         if isinstance(self.host, str) and self.host.startswith("[") and self.host.endswith("]"):
@@ -2053,6 +2504,8 @@ class HTTPConnectionWithTimeout(http.client.HTTPConnection):
 
         try:
             hc_resp = self.httpcore_pool.handle_request(hc_req)
+            if hc_resp.extensions.get("http_version") == b"HTTP/2":
+                self._http2_established = True
             net_stream = hc_resp.extensions.get("network_stream")
             if net_stream is not None:
                 sock_obj = net_stream.get_extra_info("socket")
@@ -2127,6 +2580,7 @@ class HTTPSConnectionWithTimeout(HTTPConnectionWithTimeout, http.client.HTTPSCon
         self._last_sock = None
         self._local = threading.local()
         self._pool_maxsize = pool_maxsize
+        self._http2_established = False
 
         self.disable_ssl_certificate_validation = disable_ssl_certificate_validation
         self.ca_certs = _resolve_ca_certs(ca_certs)
@@ -2182,6 +2636,7 @@ class HTTPSConnectionWithTimeout(HTTPConnectionWithTimeout, http.client.HTTPSCon
     def downgrade_to_http1(self):
         """Downgrade connection to HTTP/1.1 by disabling HTTP/2 ALPN and recreating the connection pool."""
         self.enable_http2 = False
+        self._http2_established = False
         self.close()
         if hasattr(self, "_context") and self._context is not None:
             with contextlib.suppress(NotImplementedError, ssl.SSLError):
@@ -2301,6 +2756,7 @@ class Http:
             self.pool_maxsize = pool_maxsize
 
         self._http2_downgraded_hosts = set()
+        self._http2_verified_hosts = set()
 
         # Map domain name to an httplib connection
         self.connections = {}
@@ -2372,6 +2828,7 @@ class Http:
     def force_http11(self):
         """Force this Http instance to use HTTP/1.1 only and downgrade all active connections."""
         self.enable_http2 = False
+        self._http2_verified_hosts.clear()
         with _get_http_lock(self):
             for conn in self.connections.values():
                 if hasattr(conn, "downgrade_to_http1"):
@@ -2394,13 +2851,39 @@ class Http:
 
     def _record_host_downgrade(self, host_or_authority):
         self._http2_downgraded_hosts.add(host_or_authority)
+        self._http2_verified_hosts.discard(host_or_authority)
         with _DOWNGRADE_LOCK:
             DOWNGRADED_HOSTS.add(host_or_authority)
+            HTTP2_VERIFIED_HOSTS.discard(host_or_authority)
         if ":" not in host_or_authority or host_or_authority.endswith(":443"):
             host_only = host_or_authority.split(":")[0]
             self._http2_downgraded_hosts.add(host_only)
+            self._http2_verified_hosts.discard(host_only)
             with _DOWNGRADE_LOCK:
                 DOWNGRADED_HOSTS.add(host_only)
+                HTTP2_VERIFIED_HOSTS.discard(host_only)
+
+    def _record_host_http2_verified(self, host_or_authority):
+        self._http2_verified_hosts.add(host_or_authority)
+        with _DOWNGRADE_LOCK:
+            HTTP2_VERIFIED_HOSTS.add(host_or_authority)
+        if ":" not in host_or_authority or host_or_authority.endswith(":443"):
+            host_only = host_or_authority.split(":")[0]
+            self._http2_verified_hosts.add(host_only)
+            with _DOWNGRADE_LOCK:
+                HTTP2_VERIFIED_HOSTS.add(host_only)
+
+    def _is_host_http2_verified(self, host_or_authority):
+        if host_or_authority in self._http2_verified_hosts:
+            return True
+        if ":" not in host_or_authority or host_or_authority.endswith(":443"):
+            host_only = host_or_authority.split(":")[0]
+            if host_only in self._http2_verified_hosts:
+                return True
+            with _DOWNGRADE_LOCK:
+                return host_or_authority in HTTP2_VERIFIED_HOSTS or host_only in HTTP2_VERIFIED_HOSTS
+        with _DOWNGRADE_LOCK:
+            return host_or_authority in HTTP2_VERIFIED_HOSTS
 
     def _is_host_downgraded(self, host_or_authority):
         host_only = host_or_authority.split(":")[0]
@@ -2422,6 +2905,8 @@ class Http:
     def __setstate__(self, state):
         self.__dict__.update(state)
         self.connections = {}
+        if not hasattr(self, "_http2_verified_hosts"):
+            self._http2_verified_hosts = set()
 
     def _auth_from_challenge(self, host, request_uri, headers, response, content):
         """A generator that creates Authorization objects
@@ -2456,6 +2941,11 @@ class Http:
         i = 0
         seen_bad_status_line = False
         uses_pool = getattr(conn, "_uses_httpcore_pool", False)
+        conn_authority = (
+            f"{conn.host}:{conn.port}"
+            if getattr(conn, "port", None) not in (None, 443)
+            else getattr(conn, "host", "")
+        )
         initial_body_pos = body.tell() if hasattr(body, "tell") else None
         while i < RETRIES:
             i += 1
@@ -2468,16 +2958,23 @@ class Http:
                 conn.request(method, request_uri, body, headers)
                 response = conn.getresponse()
             except socket.timeout:
-                conn.close()
+                if not uses_pool:
+                    conn.close()
                 raise
             except socket.gaierror:
-                conn.close()
+                if not uses_pool:
+                    conn.close()
                 raise ServerNotFoundError("Unable to find the server at %s" % conn.host)
             except Exception as exc:
+                h2_already_verified = (
+                    getattr(conn, "_http2_established", False)
+                    or (conn_authority and self._is_host_http2_verified(conn_authority))
+                )
                 can_downgrade = (
                     getattr(conn, "_is_https", False)
                     and getattr(conn, "enable_http2", False)
                     and getattr(self, "auto_downgrade_http2", False)
+                    and (not h2_already_verified or _is_h2_http11_required(exc))
                 )
                 if can_downgrade and _should_downgrade_on_error(exc):
                     if getattr(conn, "debuglevel", 0) > 0 or getattr(self, "debuglevel", 0) > 0:
@@ -2485,11 +2982,6 @@ class Http:
                             f"auto-downgrade: HTTP/2 failed for {conn.host} ({type(exc).__name__}: {exc}), "
                             f"falling back to HTTP/1.1 and retrying"
                         )
-                    conn_authority = (
-                        f"{conn.host}:{conn.port}"
-                        if getattr(conn, "port", None) not in (None, 443)
-                        else conn.host
-                    )
                     self._record_host_downgrade(conn_authority)
                     conn.downgrade_to_http1()
                     i = 0
@@ -2497,50 +2989,81 @@ class Http:
 
                 if isinstance(exc, (http.client.BadStatusLine, http.client.ResponseNotReady)):
                     if not seen_bad_status_line and i == 1:
+                        if getattr(conn, "debuglevel", 0) > 0 or getattr(self, "debuglevel", 0) > 0:
+                            h2_ev = _extract_h2_event(exc)
+                            if h2_ev is not None:
+                                _debug_print(
+                                    f"http2: rotating connection for {conn.host} ({h2_ev})"
+                                )
                         i = 0
                         seen_bad_status_line = True
-                        conn.close()
                         if not uses_pool:
+                            conn.close()
                             conn.connect()
                         continue
                     else:
-                        conn.close()
+                        if not uses_pool:
+                            conn.close()
                         raise exc
 
                 if isinstance(exc, socket.error):
                     errno_ = _errno_from_exception(exc)
                     if errno_ in (errno.ENETUNREACH, errno.EADDRNOTAVAIL) and i < RETRIES:
                         continue  # retry on potentially transient errors
-                    conn.close()
+                    if (
+                        uses_pool
+                        and (
+                            errno_ in (errno.ECONNRESET, errno.EPIPE, errno.ECONNABORTED)
+                            or isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError))
+                        )
+                        and i < RETRIES
+                    ):
+                        continue
+                    if not uses_pool:
+                        conn.close()
+                    raise exc
+
+                if _is_client_validation_error(exc):
                     raise exc
 
                 if isinstance(exc, http.client.HTTPException):
-                    if conn.sock is None:
-                        if i < RETRIES - 1:
+                    if i < RETRIES:
+                        if not uses_pool:
                             conn.close()
                             conn.connect()
-                            continue
-                        else:
-                            conn.close()
-                            raise exc
-                    if i < RETRIES - 1:
-                        conn.close()
-                        conn.connect()
                         continue
-                    conn.close()
+                    if not uses_pool:
+                        conn.close()
                     raise exc
 
-                conn.close()
+                if not uses_pool:
+                    conn.close()
                 raise exc
             else:
+                if getattr(response, "version", 11) == 20:
+                    conn._http2_established = True
+                    if conn_authority:
+                        self._record_host_http2_verified(conn_authority)
                 content = b""
                 if method == "HEAD":
                     if hasattr(response, "close"):
                         response.close()
-                    if getattr(response, "version", 11) != 20:
+                    if getattr(response, "version", 11) != 20 and not uses_pool:
                         conn.close()
                 else:
-                    content = response.read()
+                    try:
+                        content = response.read()
+                    except (http.client.BadStatusLine, http.client.RemoteDisconnected) as read_exc:
+                        if (
+                            getattr(response, "version", 11) == 20
+                            and method in self.safe_methods
+                            and not seen_bad_status_line
+                            and i == 1
+                        ):
+                            i = 0
+                            seen_bad_status_line = True
+                            continue
+                        raise read_exc
                 response = Response(response)
                 if method != "HEAD":
                     content = _decompressContent(response, content, self.limit_kwargs)
@@ -2853,9 +3376,13 @@ class Http:
             is_timeout = isinstance(e, socket.timeout)
             if is_timeout:
                 with _get_http_lock(self):
-                    conn = self.connections.pop(conn_key, None)
-                if conn:
-                    conn.close()
+                    existing_conn = self.connections.get(conn_key)
+                    if existing_conn is not None and not getattr(existing_conn, "_uses_httpcore_pool", False):
+                        self.connections.pop(conn_key, None)
+                    else:
+                        existing_conn = None
+                if existing_conn:
+                    existing_conn.close()
 
             if self.force_exception_to_status_code:
                 if isinstance(e, HttpLib2ErrorWithResponse):

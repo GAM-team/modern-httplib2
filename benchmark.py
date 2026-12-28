@@ -499,6 +499,7 @@ def benchmark_concurrent_fanout(
         resp, body = http_m2.request(u)
         return (time.perf_counter() - t0) * 1000.0, len(body), resp.status, getattr(resp, "version", 20)
 
+    seen_protos_m2: set[str] = set()
     t_wall0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [pool.submit(_task_m2, u) for u in workload]
@@ -507,11 +508,13 @@ def benchmark_concurrent_fanout(
                 ms, b_len, st, ver = f.result()
                 samples_m2.append(ms)
                 bytes_m2 += b_len
-                proto_m2 = format_protocol(ver)
+                seen_protos_m2.add(format_protocol(ver))
                 if st >= 400:
                     errs_m2 += 1
             except Exception:
                 errs_m2 += 1
+    if seen_protos_m2:
+        proto_m2 = "+".join(sorted(seen_protos_m2))
     wall_m2 = (time.perf_counter() - t_wall0) * 1000.0
     http_m2.close()
     results["modern (Shared Http, Pooled H2)"] = LatencyStats.from_samples(
