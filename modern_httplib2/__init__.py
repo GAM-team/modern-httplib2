@@ -1799,6 +1799,10 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
                             self._events[event.stream_id].append(event)
                     elif isinstance(event, _h2_events.ConnectionTerminated):
                         self._connection_terminated = event
+                        if event.error_code == _h2_errors.ErrorCodes.NO_ERROR:
+                            owner = getattr(self._network_stream, "_owner", None)
+                            if owner is not None:
+                                owner._http2_established = True
 
         if self._h2_state.state_machine.state != _h2_connection.ConnectionState.CLOSED:
             if self._connection_terminated is not None:
@@ -1879,12 +1883,19 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
                     term.last_stream_id = last_stream_id
                     term.additional_data = payload[8:] or None
                     self._connection_terminated = term
+                    owner = getattr(self._network_stream, "_owner", None)
+                    if owner is not None:
+                        owner._http2_established = True
                     events.append(term)
                 else:
                     events.extend(self._h2_state.receive_data(frame_bytes))
                     for ev in events:
                         if isinstance(ev, _h2_events.ConnectionTerminated):
                             self._connection_terminated = ev
+                            if ev.error_code == _h2_errors.ErrorCodes.NO_ERROR:
+                                owner = getattr(self._network_stream, "_owner", None)
+                                if owner is not None:
+                                    owner._http2_established = True
                     self._raw_recv_buf.clear()
                     break
             else:

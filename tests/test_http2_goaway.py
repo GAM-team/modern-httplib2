@@ -51,7 +51,11 @@ def _make_conn_terminated(error_code, last_stream_id=1):
 
 
 def _make_stream_reset(error_code, stream_id=1):
-    ev = h2.events.StreamReset(stream_id=stream_id)
+    try:
+        ev = h2.events.StreamReset(stream_id=stream_id)
+    except TypeError:
+        ev = h2.events.StreamReset()
+        ev.stream_id = stream_id
     ev.error_code = error_code
     ev.remote_reset = True
     return ev
@@ -422,6 +426,12 @@ def _multi_conn_h2_tls_server(conn_handler, timeout=10.0):
             with lock:
                 state["errors"].append(exc)
         finally:
+            if ssl_sock is not None and ssl_sock.fileno() != -1:
+                with contextlib.suppress(OSError, ssl.SSLError):
+                    ssl_sock.shutdown(socket.SHUT_WR)
+                    ssl_sock.settimeout(0.05)
+                    while ssl_sock.recv(4096):
+                        pass
             for s in (ssl_sock, raw_sock):
                 if s is not None:
                     with contextlib.suppress(OSError):
