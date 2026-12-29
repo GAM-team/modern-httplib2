@@ -3297,7 +3297,14 @@ class Http:
         if body is None or isinstance(body, (bytes, bytearray, memoryview, str, list, tuple)):
             return body, None
         if hasattr(body, "read"):
-            if hasattr(body, "tell") and hasattr(body, "seek"):
+            seekable_fn = getattr(body, "seekable", None)
+            is_seekable = True
+            if callable(seekable_fn):
+                try:
+                    is_seekable = bool(seekable_fn())
+                except Exception:
+                    is_seekable = False
+            if is_seekable and hasattr(body, "tell") and hasattr(body, "seek"):
                 try:
                     pos = body.tell()
                     body.seek(pos)

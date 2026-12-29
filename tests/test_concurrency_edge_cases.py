@@ -629,6 +629,32 @@ def test_unseekable_pipe_generator_and_offset_bytesio_across_401_and_307():
 
     assert received_2 == [b"gen-part-two", b"bytesio-tail-data"]
 
+    # 4. Windows CRT pipe behavior: seekable() returns False, yet tell()/seek(0) return 0
+    # without raising OSError(ESPIPE) and without rewinding the consumed buffer!
+    class Win32StylePipeStream:
+        def __init__(self, payload: bytes):
+            self._buf = bytearray(payload)
+
+        def seekable(self) -> bool:
+            return False
+
+        def tell(self) -> int:
+            return 0
+
+        def seek(self, pos: int) -> int:
+            return 0
+
+        def read(self) -> bytes:
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+
+    norm_body, norm_pos = httplib2.Http._prepare_replayable_body(
+        Win32StylePipeStream(b"win32-pipe-bytes")
+    )
+    assert norm_body == b"win32-pipe-bytes"
+    assert norm_pos is None
+
 
 # ---------------------------------------------------------------------------
 # 9. Concurrent Shared Http() Digest Auth Nonce-Count, Dedup, & Pickling
