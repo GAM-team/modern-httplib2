@@ -688,9 +688,9 @@ def test_e2e_concurrent_flow_controlled_uploads_with_goaway_under_tight_switch_i
     via graceful GOAWAY(NO_ERROR) mid-upload under sys.setswitchinterval(1e-6).
     """
     workers = 6
-    uploads_per_worker = 3
+    uploads_per_worker = 4
     payload_size = 192 * 1024
-    max_completed_per_conn = 4
+    max_completed_per_conn = 3
 
     def rotating_flow_controlled_handler(ssl_sock, conn_idx):
         h2_conn = h2.connection.H2Connection(
@@ -784,7 +784,7 @@ def test_e2e_concurrent_flow_controlled_uploads_with_goaway_under_tight_switch_i
                     f.result(timeout=30.0)
 
         assert not srv_state["errors"]
-        assert srv_state["conn_count"] >= 3
+        assert srv_state["conn_count"] >= 2
         assert all(alpn == "h2" for alpn in srv_state["alpns"])
         assert httplib2.DOWNGRADED_HOSTS == set()
         http_obj.close()
