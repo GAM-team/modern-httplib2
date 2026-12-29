@@ -1429,6 +1429,10 @@ _MAX_H2_WIRE_RETRIES = 4
 _MAX_H2_ROTATION_RETRIES = 16
 
 
+class _EarlyResponseReceived(Exception):
+    """Internal signal that the peer sent a complete RFC 9113 §8.1 response + RST_STREAM(NO_ERROR)."""
+
+
 class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
     """High-concurrency thread-safe HTTP/2 connection subclass for httpcore.
 
@@ -1454,6 +1458,8 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
         self._write_lock = threading.RLock()
         self._raw_recv_buf = bytearray()
         self._raw_framing_disabled = False
+        self._max_streams = 100
+        self._max_streams_semaphore = _HttpcoreSemaphore(100)
 
     def _raise_wire_retry_or_protocol_error(
         self, request: _HttpcoreRequest, event, *, stream_id: int | None = None
@@ -1651,11 +1657,29 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
             return
         if has_nonempty_body is None and not _httpcore_has_body_headers(request):
             return
-        for data in request.stream:
-            self._send_stream_data(request, stream_id, data)
-        self._send_end_stream(request, stream_id)
+        try:
+            for data in request.stream:
+                self._send_stream_data(request, stream_id, data)
+            self._send_end_stream(request, stream_id)
+        except _EarlyResponseReceived:
+            return
 
     def _check_stream_send_allowed(self, request: _HttpcoreRequest, stream_id: int) -> None:
+        stream_events = self._events.get(stream_id)
+        if stream_events:
+            snapshot = list(stream_events)
+            reset_ev = next((e for e in snapshot if isinstance(e, _h2_events.StreamReset)), None)
+            if reset_ev is not None:
+                has_resp = any(isinstance(e, _h2_events.ResponseReceived) for e in snapshot)
+                has_end = any(isinstance(e, _h2_events.StreamEnded) for e in snapshot)
+                if has_resp and has_end and reset_ev.error_code == _h2_errors.ErrorCodes.NO_ERROR:
+                    with contextlib.suppress(ValueError):
+                        stream_events.remove(reset_ev)
+                    raise _EarlyResponseReceived()
+                if reset_ev.error_code == _h2_errors.ErrorCodes.REFUSED_STREAM:
+                    self._raise_wire_retry_or_protocol_error(request, reset_ev, stream_id=stream_id)
+                raise _HttpcoreRemoteProtocolError(reset_ev)
+
         if self._connection_terminated is not None:
             if self._connection_terminated.error_code != _h2_errors.ErrorCodes.NO_ERROR:
                 raise _HttpcoreRemoteProtocolError(self._connection_terminated)
@@ -1673,29 +1697,45 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
             err = _HttpcoreRemoteProtocolError("Server disconnected")
             err._h2_goaway_closed = True
             raise err
+        h2_stream = self._h2_state.streams.get(stream_id)
+        if h2_stream is None or h2_stream.closed:
+            raise _HttpcoreRemoteProtocolError(f"HTTP/2 stream {stream_id} closed")
 
     def _send_stream_data(self, request: _HttpcoreRequest, stream_id: int, data: bytes) -> None:
-        while data:
-            max_flow = self._wait_for_outgoing_flow(request, stream_id)
-            chunk_size = min(len(data), max_flow)
-            chunk, data = data[:chunk_size], data[chunk_size:]
+        view = memoryview(data)
+        offset = 0
+        total = len(view)
+        while offset < total:
             with self._write_lock:
                 self._check_stream_send_allowed(request, stream_id)
-                try:
-                    self._h2_state.send_data(stream_id, chunk)
-                    self._write_outgoing_data(request)
-                except (_HttpcoreWriteError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as write_exc:
-                    self._connection_error = True
-                    if (
-                        self._connection_terminated is not None
-                        and self._connection_terminated.last_stream_id is not None
-                        and stream_id > self._connection_terminated.last_stream_id
-                        and _is_graceful_h2_goaway(self._connection_terminated)
-                    ):
-                        self._raise_wire_retry_or_protocol_error(
-                            request, self._connection_terminated, stream_id=stream_id
-                        )
-                    raise write_exc
+                local_flow = self._h2_state.local_flow_control_window(stream_id)
+                max_frame = self._h2_state.max_outbound_frame_size
+                chunk_size = min(total - offset, local_flow, max_frame)
+                if chunk_size > 0:
+                    chunk = view[offset : offset + chunk_size]
+                    offset += chunk_size
+                    try:
+                        self._h2_state.send_data(stream_id, chunk)
+                        self._write_outgoing_data(request)
+                    except (
+                        _HttpcoreWriteError,
+                        BrokenPipeError,
+                        ConnectionResetError,
+                        ConnectionAbortedError,
+                    ) as write_exc:
+                        self._connection_error = True
+                        if (
+                            self._connection_terminated is not None
+                            and self._connection_terminated.last_stream_id is not None
+                            and stream_id > self._connection_terminated.last_stream_id
+                            and _is_graceful_h2_goaway(self._connection_terminated)
+                        ):
+                            self._raise_wire_retry_or_protocol_error(
+                                request, self._connection_terminated, stream_id=stream_id
+                            )
+                        raise write_exc
+                    continue
+            self._wait_for_outgoing_flow(request, stream_id)
 
     def _send_end_stream(self, request: _HttpcoreRequest, stream_id: int) -> None:
         with self._write_lock:
@@ -1722,7 +1762,7 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
             local_flow = self._h2_state.local_flow_control_window(stream_id)
             max_frame_size = self._h2_state.max_outbound_frame_size
         flow = min(local_flow, max_frame_size)
-        while flow == 0:
+        while flow <= 0:
             self._receive_events(request, stream_id=stream_id, wait_for_flow=True)
             with self._write_lock:
                 self._check_stream_send_allowed(request, stream_id)
@@ -1751,11 +1791,16 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
         with self._read_lock:
             if wait_for_flow and stream_id is not None:
                 with self._write_lock:
+                    stream_events = self._events.get(stream_id)
+                    if stream_events and any(isinstance(e, _h2_events.StreamReset) for e in list(stream_events)):
+                        return
+                    h2_stream = self._h2_state.streams.get(stream_id)
                     if (
-                        self._state != _HttpcoreHTTPConnectionState.CLOSED
-                        and self._h2_state.state_machine.state != _h2_connection.ConnectionState.CLOSED
-                        and stream_id in self._h2_state.streams
-                        and self._h2_state.local_flow_control_window(stream_id) > 0
+                        self._state == _HttpcoreHTTPConnectionState.CLOSED
+                        or self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED
+                        or h2_stream is None
+                        or h2_stream.closed
+                        or self._h2_state.local_flow_control_window(stream_id) > 0
                     ):
                         return
             elif not wait_for_flow and stream_id is not None and self._events.get(stream_id):
