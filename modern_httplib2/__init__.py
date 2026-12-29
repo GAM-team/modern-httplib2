@@ -3291,33 +3291,20 @@ class Http:
 
     @staticmethod
     def _prepare_replayable_body(body):
-        """Normalize unseekable streams and single-pass iterators so retries, 401 auth
-        challenges, and 307/308 redirects replay the complete request body intact.
+        """Materialize file-like streams and single-pass iterators once into bytes so
+        retries, 401 auth challenges, and 307/308 redirects replay the exact payload
+        across all platforms (including Windows anonymous pipes where _lseeki64 returns 0).
         """
         if body is None or isinstance(body, (bytes, bytearray, memoryview, str, list, tuple)):
-            return body, None
+            return body
         if hasattr(body, "read"):
-            seekable_fn = getattr(body, "seekable", None)
-            is_seekable = True
-            if callable(seekable_fn):
-                try:
-                    is_seekable = bool(seekable_fn())
-                except Exception:
-                    is_seekable = False
-            if is_seekable and hasattr(body, "tell") and hasattr(body, "seek"):
-                try:
-                    pos = body.tell()
-                    body.seek(pos)
-                    return body, pos
-                except (OSError, IOError, ValueError, AttributeError):
-                    pass
             data = body.read()
-            return (data.encode("utf-8") if isinstance(data, str) else bytes(data)), None
+            return data.encode("utf-8") if isinstance(data, str) else bytes(data)
         try:
             chunks = [c.encode("utf-8") if isinstance(c, str) else bytes(c) for c in body]
-            return b"".join(chunks), None
+            return b"".join(chunks)
         except TypeError:
-            return body, None
+            return body
 
     def _conn_request(self, conn, request_uri, method, body, headers):
         if RETRIES < 1:
@@ -3332,12 +3319,9 @@ class Http:
             if getattr(conn, "port", None) not in (None, 443)
             else getattr(conn, "host", "")
         )
-        body, initial_body_pos = self._prepare_replayable_body(body)
+        body = self._prepare_replayable_body(body)
         while i < RETRIES:
             i += 1
-            if initial_body_pos is not None and hasattr(body, "seek"):
-                with contextlib.suppress(Exception):
-                    body.seek(initial_body_pos)
             attempted_h2 = bool(
                 getattr(conn, "_is_https", False) and getattr(conn, "enable_http2", False)
             )
@@ -3469,7 +3453,7 @@ class Http:
         """Do the actual request using the connection object
         and also follow one level of redirects if necessary"""
 
-        body, initial_body_pos = self._prepare_replayable_body(body)
+        body = self._prepare_replayable_body(body)
 
         with _get_http_lock(self):
             auth_snapshot = list(self.authorizations)
@@ -3482,18 +3466,12 @@ class Http:
 
         if auth_obj:
             if auth_obj.response(response, body):
-                if initial_body_pos is not None and hasattr(body, "seek"):
-                    with contextlib.suppress(Exception):
-                        body.seek(initial_body_pos)
                 auth_obj.request(method, request_uri, headers, body)
                 (response, content) = self._conn_request(conn, request_uri, method, body, headers)
                 response._stale_digest = 1
 
         if response.status == 401:
             for authorization in self._auth_from_challenge(host, request_uri, headers, response, content):
-                if initial_body_pos is not None and hasattr(body, "seek"):
-                    with contextlib.suppress(Exception):
-                        body.seek(initial_body_pos)
                 authorization.request(method, request_uri, headers, body)
                 (response, content) = self._conn_request(conn, request_uri, method, body, headers)
                 if response.status != 401:
@@ -3575,9 +3553,6 @@ class Http:
                                 del headers["cookie"]
                             if "host" in headers:
                                 del headers["host"]
-                        if body is not None and initial_body_pos is not None and hasattr(body, "seek"):
-                            with contextlib.suppress(Exception):
-                                body.seek(initial_body_pos)
                         (response, content) = self.request(
                             location, method=redirect_method, body=body, headers=headers, redirections=redirections - 1,
                         )
