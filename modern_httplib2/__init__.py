@@ -1,4 +1,8 @@
-"""Small, fast, modern HTTP client library for Python 3.11+ powered by httpcore and h2."""
+"""Small, fast, modern HTTP client library for Python 3.11+ powered by httpcore and h2.
+
+See DIFFERENCES.md at the repository root for the authoritative catalog of intentional
+behavioral differences vs. legacy httplib2 and subclass overrides vs. upstream httpcore.
+"""
 
 import base64
 import calendar
@@ -751,7 +755,12 @@ class DigestAuthentication(Authentication):
         self.challenge["nc"] = 1
 
     def request(self, method, request_uri, headers, content, cnonce=None):
-        """Modify the request headers"""
+        """Modify the request headers.
+
+        Intentional difference vs. legacy httplib2 (see DIFFERENCES.md §1.2):
+        Synchronizes Digest nonce-count (`nc`) allocation so concurrent threads sharing
+        a single `Http()` instance never emit duplicate `nc` values.
+        """
         H = lambda x: _md5(x.encode("utf-8")).hexdigest()
         KD = lambda s, d: H(f"{s}:{d}")
         A2 = f"{method}:{request_uri}"
@@ -1471,6 +1480,11 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
     strips HTTP/1.1 connection-specific headers forbidden by RFC 9113, supports RFC 9113
     graceful GOAWAY draining without aborting in-flight streams, and serializes all h2
     state machine mutations across concurrent worker threads.
+
+    See DIFFERENCES.md §2 for the full matrix of intentional overrides vs. upstream httpcore
+    (atomic outbound flow-control reservation, negative window & mid-upload StreamReset
+    handling, Condition-backed stream limits, acyclic lock ordering, and RST_STREAM(CANCEL)
+    + inbound connection window recovery on early stream close).
     """
 
     _FORBIDDEN_H2_HEADERS = frozenset(
@@ -3294,6 +3308,12 @@ class Http:
         """Materialize file-like streams and single-pass iterators once into bytes so
         retries, 401 auth challenges, and 307/308 redirects replay the exact payload
         across all platforms (including Windows anonymous pipes where _lseeki64 returns 0).
+
+        Intentional difference vs. legacy httplib2 (see DIFFERENCES.md §1.3):
+        Legacy httplib2 leaves `read()` streams and iterators exhausted at EOF after the
+        first transmit, causing retries, 401 challenges, and 307/308 redirects to send
+        0 bytes. Because modern-httplib2 already buffers request content per httpcore
+        Request, materializing once upfront preserves full replay fidelity everywhere.
         """
         if body is None or isinstance(body, (bytes, bytearray, memoryview, str, list, tuple)):
             return body
@@ -3532,6 +3552,9 @@ class Http:
                         if "content-location" not in old_response:
                             old_response["content-location"] = absolute_uri
                         redirect_method = method
+                        # Intentional security hardening vs. legacy httplib2 (see DIFFERENCES.md §1.4):
+                        # Strip body framing headers on 302/303 POST->GET, always strip Authorization
+                        # on HTTPS->HTTP scheme downgrades, and strip Cookie/Host across origins.
                         if response.status in [302, 303]:
                             redirect_method = "GET"
                             body = None

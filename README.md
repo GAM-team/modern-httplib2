@@ -171,5 +171,6 @@ resp, content = authed_http.request("https://www.googleapis.com/oauth2/v1/ token
 ## Maintenance & Compatibility
 
 `modern-httplib2` is maintained as a stable, low-churn drop-in transport layer:
+- **Intentional Behavior Differences & Overrides**: See [`DIFFERENCES.md`](DIFFERENCES.md) for the complete catalog of intentional thread-safety, HTTP/2, body-replay, and security differences vs. legacy `httplib2`, as well as protocol/concurrency overrides vs. upstream `httpcore`.
 - **Upstream Alignment**: Automated weekly checks monitor [`httplib2/httplib2`](https://github.com/httplib2/httplib2) for protocol or security updates.
 - **Continuous Canary Testing**: Weekly scheduled CI runs test against both minimum supported dependency versions and the latest PyPI releases of `httpcore`, `h2`, `pyparsing`, `certifi`, `google-auth`, `google-auth-httplib2`, `google-api-python-client`, pre-release CPython, and `pip-audit`.
