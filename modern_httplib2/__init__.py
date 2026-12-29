@@ -86,12 +86,14 @@ try:
         HTTPConnectionState as _HttpcoreHTTPConnectionState,
         has_body_headers as _httpcore_has_body_headers,
     )
+    from httpcore._ssl import default_ssl_context as _httpcore_default_ssl_context
     from httpcore._synchronization import Semaphore as _HttpcoreSemaphore
     from httpcore._utils import is_socket_readable as _is_socket_readable
     import h2.connection as _h2_connection
     import h2.errors as _h2_errors
     import h2.events as _h2_events
     import h2.exceptions as _h2_exceptions
+    import h2.settings as _h2_settings
 finally:
     if _lazy_mode is not None:
         try:
@@ -645,6 +647,20 @@ def _cnonce():
     return dig[:16]
 
 
+_AUTH_LOCKS_GUARD = threading.RLock()
+
+
+def _get_auth_lock(auth_instance):
+    lock = getattr(auth_instance, "_lock", None)
+    if lock is None:
+        with _AUTH_LOCKS_GUARD:
+            lock = getattr(auth_instance, "_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                auth_instance._lock = lock
+    return lock
+
+
 class Authentication:
     def __init__(self, credentials, host, request_uri, headers, response, content, http):
         (scheme, authority, path, query, fragment) = parse_uri(request_uri)
@@ -652,6 +668,11 @@ class Authentication:
         self.host = host
         self.credentials = credentials
         self.http = http
+
+    def __getstate__(self):
+        state_dict = copy.copy(self.__dict__)
+        state_dict.pop("_lock", None)
+        return state_dict
 
     def depth(self, request_uri):
         (scheme, authority, path, query, fragment) = parse_uri(request_uri)
@@ -734,36 +755,48 @@ class DigestAuthentication(Authentication):
         H = lambda x: _md5(x.encode("utf-8")).hexdigest()
         KD = lambda s, d: H(f"{s}:{d}")
         A2 = f"{method}:{request_uri}"
-        self.challenge["cnonce"] = cnonce or _cnonce()
+        h_a1 = H(self.A1)
+        h_a2 = H(A2)
+        chosen_cnonce = cnonce or _cnonce()
+        with _get_auth_lock(self):
+            nc_val = self.challenge["nc"]
+            self.challenge["nc"] = nc_val + 1
+            self.challenge["cnonce"] = chosen_cnonce
+            nonce = self.challenge["nonce"]
+            qop = self.challenge["qop"]
+            realm = self.challenge["realm"]
+            alg = self.challenge["algorithm"]
+            opaque = self.challenge.get("opaque")
         request_digest = '"%s"' % KD(
-            H(self.A1),
-            f"{self.challenge['nonce']}:{self.challenge['nc']:08x}:{self.challenge['cnonce']}:{self.challenge['qop']}:{H(A2)}",
+            h_a1,
+            f"{nonce}:{nc_val:08x}:{chosen_cnonce}:{qop}:{h_a2}",
         )
-        headers["authorization"] = (
-            f'Digest username="{self.credentials[0]}", realm="{self.challenge["realm"]}", '
-            f'nonce="{self.challenge["nonce"]}", uri="{request_uri}", '
-            f'algorithm={self.challenge["algorithm"]}, response={request_digest}, '
-            f'qop={self.challenge["qop"]}, nc={self.challenge["nc"]:08x}, '
-            f'cnonce="{self.challenge["cnonce"]}"'
+        auth_val = (
+            f'Digest username="{self.credentials[0]}", realm="{realm}", '
+            f'nonce="{nonce}", uri="{request_uri}", '
+            f'algorithm={alg}, response={request_digest}, '
+            f'qop={qop}, nc={nc_val:08x}, '
+            f'cnonce="{chosen_cnonce}"'
         )
-        if self.challenge.get("opaque"):
-            headers["authorization"] += f', opaque="{self.challenge["opaque"]}"'
-        self.challenge["nc"] += 1
+        if opaque:
+            auth_val += f', opaque="{opaque}"'
+        headers["authorization"] = auth_val
 
     def response(self, response, content):
-        if "authentication-info" not in response:
-            challenge = auth._parse_www_authenticate(response, "www-authenticate").get("digest", {})
-            if "true" == challenge.get("stale"):
-                self.challenge["nonce"] = challenge["nonce"]
-                self.challenge["nc"] = 1
-                return True
-        else:
-            updated_challenge = auth._parse_authentication_info(response, "authentication-info")
+        with _get_auth_lock(self):
+            if "authentication-info" not in response:
+                challenge = auth._parse_www_authenticate(response, "www-authenticate").get("digest", {})
+                if "true" == challenge.get("stale"):
+                    self.challenge["nonce"] = challenge["nonce"]
+                    self.challenge["nc"] = 1
+                    return True
+            else:
+                updated_challenge = auth._parse_authentication_info(response, "authentication-info")
 
-            if "nextnonce" in updated_challenge:
-                self.challenge["nonce"] = updated_challenge["nextnonce"]
-                self.challenge["nc"] = 1
-        return False
+                if "nextnonce" in updated_challenge:
+                    self.challenge["nonce"] = updated_challenge["nextnonce"]
+                    self.challenge["nc"] = 1
+            return False
 
 
 AUTH_SCHEME_CLASSES = {
@@ -814,7 +847,7 @@ class Credentials:
         self.credentials = []
 
     def iter(self, domain):
-        for cdomain, name, password in self.credentials:
+        for cdomain, name, password in list(self.credentials):
             if cdomain == "" or domain == cdomain:
                 yield (name, password)
 
@@ -827,7 +860,7 @@ class KeyCerts(Credentials):
         self.credentials.append((domain.lower(), key, cert, password))
 
     def iter(self, domain):
-        for cdomain, key, cert, password in self.credentials:
+        for cdomain, key, cert, password in list(self.credentials):
             if cdomain == "" or domain == cdomain:
                 yield (key, cert, password)
 
@@ -1165,6 +1198,7 @@ def _should_downgrade_on_error(exc):
 
 
 _HALF_CLOSED_SOCKS = []
+_HALF_CLOSED_LOCK = threading.Lock()
 
 
 def _wait_socket(sock: socket.socket, for_write: bool, timeout: float | None) -> bool:
@@ -1313,9 +1347,12 @@ class _Httplib2SyncStream(_HttpcoreNetworkStream):
             self._timed_out = False
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_WR)
-            _HALF_CLOSED_SOCKS.append(sock)
-            while len(_HALF_CLOSED_SOCKS) > 16:
-                old_sock = _HALF_CLOSED_SOCKS.pop(0)
+            evicted = []
+            with _HALF_CLOSED_LOCK:
+                _HALF_CLOSED_SOCKS.append(sock)
+                while len(_HALF_CLOSED_SOCKS) > 16:
+                    evicted.append(_HALF_CLOSED_SOCKS.pop(0))
+            for old_sock in evicted:
                 with contextlib.suppress(OSError):
                     old_sock.close()
         else:
@@ -1342,12 +1379,6 @@ class _Httplib2SyncStream(_HttpcoreNetworkStream):
                 )
             return self
         try:
-            if self._enable_http2:
-                with contextlib.suppress(NotImplementedError):
-                    ssl_context.set_alpn_protocols(["h2", "http/1.1"])
-            else:
-                with contextlib.suppress(NotImplementedError):
-                    ssl_context.set_alpn_protocols(["http/1.1"])
             self._sock.settimeout(timeout if has_timeout(timeout) else None)
             ssl_sock = ssl_context.wrap_socket(self._sock, server_hostname=server_hostname)
             self._sock = ssl_sock
@@ -1456,10 +1487,89 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._write_lock = threading.RLock()
-        self._raw_recv_buf = bytearray()
-        self._raw_framing_disabled = False
+        self._stream_cond = threading.Condition()
+        self._active_streams = 0
         self._max_streams = 100
         self._max_streams_semaphore = _HttpcoreSemaphore(100)
+        self._raw_recv_buf = bytearray()
+        self._raw_framing_disabled = False
+
+    def _notify_stream_waiters(self) -> None:
+        with self._stream_cond:
+            self._stream_cond.notify_all()
+
+    def _acquire_stream_slot(self, request: _HttpcoreRequest) -> None:
+        timeouts = request.extensions.get("timeout", {})
+        timeout = timeouts.get("pool", None)
+        eff_timeout = timeout if has_timeout(timeout) else None
+        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+
+        unavailable = False
+        with self._stream_cond:
+            while True:
+                if (
+                    self._state == _HttpcoreHTTPConnectionState.CLOSED
+                    or self._connection_error
+                    or self._connection_terminated is not None
+                    or self._used_all_stream_ids
+                    or self._max_streams <= 0
+                    or self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED
+                ):
+                    unavailable = True
+                    break
+                if self._active_streams < self._max_streams:
+                    self._active_streams += 1
+                    return
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._request_count -= 1
+                        raise _HttpcorePoolTimeout("Timed out waiting for available HTTP/2 stream slot")
+                    self._stream_cond.wait(timeout=min(remaining, 0.05))
+                else:
+                    self._stream_cond.wait(timeout=0.05)
+
+        if unavailable:
+            self._request_count -= 1
+            should_close = False
+            with self._state_lock:
+                if (
+                    not self._events
+                    and self._state != _HttpcoreHTTPConnectionState.CLOSED
+                    and (
+                        self._connection_terminated is not None
+                        or self._connection_error
+                        or self._used_all_stream_ids
+                        or self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED
+                    )
+                ):
+                    should_close = True
+            if should_close:
+                self.close()
+            raise httpcore.ConnectionNotAvailable()
+
+    def _release_stream_slot(self) -> None:
+        with self._stream_cond:
+            if self._active_streams > 0:
+                self._active_streams -= 1
+            self._stream_cond.notify_all()
+
+    def _receive_remote_settings_change(self, event) -> None:
+        max_concurrent_streams = event.changed_settings.get(
+            _h2_settings.SettingCodes.MAX_CONCURRENT_STREAMS
+        )
+        if max_concurrent_streams is not None:
+            new_max_streams = max(
+                0,
+                min(
+                    max_concurrent_streams.new_value,
+                    self._h2_state.local_settings.max_concurrent_streams,
+                ),
+            )
+            with self._stream_cond:
+                if new_max_streams != self._max_streams:
+                    self._max_streams = new_max_streams
+                    self._stream_cond.notify_all()
 
     def _raise_wire_retry_or_protocol_error(
         self, request: _HttpcoreRequest, event, *, stream_id: int | None = None
@@ -1488,6 +1598,7 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
             and not self._connection_error
             and self._connection_terminated is None
             and not self._used_all_stream_ids
+            and self._max_streams > 0
             and not (
                 self._h2_state.state_machine.state
                 == _h2_connection.ConnectionState.CLOSED
@@ -1512,43 +1623,59 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
                     raise
                 self._sent_connection_init = True
                 local_settings_max_streams = self._h2_state.local_settings.max_concurrent_streams
-                self._max_streams = local_settings_max_streams
-                self._max_streams_semaphore = _HttpcoreSemaphore(local_settings_max_streams)
+                with self._stream_cond:
+                    self._max_streams = local_settings_max_streams
 
-        self._max_streams_semaphore.acquire()
+        self._acquire_stream_slot(request)
         stream_id = None
         try:
+            abort_conn = False
             with self._write_lock:
                 if (
                     self._state == _HttpcoreHTTPConnectionState.CLOSED
                     or self._connection_error
                     or self._connection_terminated is not None
+                    or self._max_streams <= 0
                     or self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED
                 ):
                     self._request_count -= 1
-                    self._max_streams_semaphore.release()
-                    with self._state_lock:
-                        if not self._events:
-                            self.close()
-                    raise httpcore.ConnectionNotAvailable()
-                try:
-                    stream_id = self._h2_state.get_next_available_stream_id()
-                    self._events[stream_id] = []
-                except _h2_exceptions.NoAvailableStreamIDError:
-                    self._used_all_stream_ids = True
-                    self._request_count -= 1
-                    self._max_streams_semaphore.release()
-                    with self._state_lock:
-                        if not self._events:
-                            self.close()
-                    raise httpcore.ConnectionNotAvailable()
-                try:
-                    self._send_request_headers(request=request, stream_id=stream_id)
-                except (_HttpcoreWriteError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as write_exc:
-                    self._connection_error = True
-                    if stream_id > 1:
-                        self._raise_wire_retry_or_protocol_error(request, write_exc, stream_id=stream_id)
-                    raise
+                    abort_conn = True
+                else:
+                    try:
+                        stream_id = self._h2_state.get_next_available_stream_id()
+                        self._events[stream_id] = []
+                    except _h2_exceptions.NoAvailableStreamIDError:
+                        self._used_all_stream_ids = True
+                        self._request_count -= 1
+                        abort_conn = True
+
+                if not abort_conn:
+                    try:
+                        self._send_request_headers(request=request, stream_id=stream_id)
+                    except (_HttpcoreWriteError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as write_exc:
+                        self._connection_error = True
+                        self._notify_stream_waiters()
+                        if stream_id > 1:
+                            self._raise_wire_retry_or_protocol_error(request, write_exc, stream_id=stream_id)
+                        raise
+
+            if abort_conn:
+                should_close = False
+                with self._state_lock:
+                    if (
+                        not self._events
+                        and self._state != _HttpcoreHTTPConnectionState.CLOSED
+                        and (
+                            self._connection_terminated is not None
+                            or self._connection_error
+                            or self._used_all_stream_ids
+                            or self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED
+                        )
+                    ):
+                        should_close = True
+                if should_close:
+                    self.close()
+                raise httpcore.ConnectionNotAvailable()
 
             self._send_request_body(request=request, stream_id=stream_id)
             try:
@@ -1582,6 +1709,7 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
                     if h2_ev is None or _is_graceful_h2_goaway(h2_ev):
                         if h2_ev is None:
                             self._connection_error = True
+                            self._notify_stream_waiters()
                         self._raise_wire_retry_or_protocol_error(
                             request, h2_ev or recv_exc, stream_id=stream_id
                         )
@@ -1599,6 +1727,8 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
         except BaseException as exc:
             if stream_id is not None:
                 self._response_closed(stream_id=stream_id)
+            else:
+                self._release_stream_slot()
             if isinstance(exc, _h2_exceptions.ProtocolError):
                 if self._connection_terminated is not None:
                     last_stream_id = self._connection_terminated.last_stream_id
@@ -1842,19 +1972,40 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
                     ):
                         if event.stream_id in self._events:
                             self._events[event.stream_id].append(event)
+                        elif isinstance(event, _h2_events.DataReceived) and event.flow_controlled_length:
+                            with self._write_lock:
+                                try:
+                                    self._h2_state.acknowledge_received_data(
+                                        event.flow_controlled_length, event.stream_id
+                                    )
+                                except _h2_exceptions.ProtocolError:
+                                    with contextlib.suppress(_h2_exceptions.ProtocolError):
+                                        self._h2_state.increment_flow_control_window(
+                                            event.flow_controlled_length, stream_id=None
+                                        )
                     elif isinstance(event, _h2_events.ConnectionTerminated):
                         self._connection_terminated = event
+                        self._notify_stream_waiters()
                         if event.error_code == _h2_errors.ErrorCodes.NO_ERROR:
                             owner = getattr(self._network_stream, "_owner", None)
                             if owner is not None:
                                 owner._http2_established = True
 
-        if self._h2_state.state_machine.state != _h2_connection.ConnectionState.CLOSED:
-            if self._connection_terminated is not None:
-                with contextlib.suppress(OSError, _HttpcoreWriteError, _h2_exceptions.ProtocolError):
+        with self._write_lock:
+            if (
+                self._state != _HttpcoreHTTPConnectionState.CLOSED
+                and self._h2_state.state_machine.state != _h2_connection.ConnectionState.CLOSED
+            ):
+                if self._connection_terminated is not None:
+                    with contextlib.suppress(
+                        OSError,
+                        _HttpcoreWriteError,
+                        _HttpcoreRemoteProtocolError,
+                        _h2_exceptions.ProtocolError,
+                    ):
+                        self._write_outgoing_data(request)
+                else:
                     self._write_outgoing_data(request)
-            else:
-                self._write_outgoing_data(request)
 
     def _receive_response_body(self, request: _HttpcoreRequest, stream_id: int):
         while True:
@@ -1928,6 +2079,7 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
                     term.last_stream_id = last_stream_id
                     term.additional_data = payload[8:] or None
                     self._connection_terminated = term
+                    self._notify_stream_waiters()
                     owner = getattr(self._network_stream, "_owner", None)
                     if owner is not None:
                         owner._http2_established = True
@@ -1937,6 +2089,7 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
                     for ev in events:
                         if isinstance(ev, _h2_events.ConnectionTerminated):
                             self._connection_terminated = ev
+                            self._notify_stream_waiters()
                             if ev.error_code == _h2_errors.ErrorCodes.NO_ERROR:
                                 owner = getattr(self._network_stream, "_owner", None)
                                 if owner is not None:
@@ -1976,13 +2129,16 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
                 err = _HttpcoreRemoteProtocolError(self._connection_terminated)
                 self._read_exception = err
                 self._connection_error = True
+                self._notify_stream_waiters()
                 raise err from exc
             self._read_exception = exc
             self._connection_error = True
+            self._notify_stream_waiters()
             raise exc
         except Exception as exc:
             self._read_exception = exc
             self._connection_error = True
+            self._notify_stream_waiters()
             raise exc
 
         try:
@@ -1998,6 +2154,7 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
                         err._h2_goaway_closed = True
                     self._read_exception = err
                     self._connection_error = True
+                    self._notify_stream_waiters()
                     raise err
                 events = self._parse_incoming_h2_data(data)
         except _h2_exceptions.ProtocolError as exc:
@@ -2010,25 +2167,89 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
                 err = _HttpcoreRemoteProtocolError(exc)
             self._read_exception = err
             self._connection_error = True
+            self._notify_stream_waiters()
             raise err from exc
         return events
 
+    def _write_outgoing_data(self, request: _HttpcoreRequest) -> None:
+        timeouts = request.extensions.get("timeout", {})
+        timeout = timeouts.get("write", None)
+
+        with self._write_lock:
+            if self._state == _HttpcoreHTTPConnectionState.CLOSED:
+                if self._connection_terminated is not None:
+                    raise _HttpcoreRemoteProtocolError(self._connection_terminated)
+                err = _HttpcoreRemoteProtocolError("Server disconnected")
+                err._h2_goaway_closed = True
+                raise err
+
+            data_to_send = self._h2_state.data_to_send()
+            if not data_to_send:
+                return
+
+            if self._write_exception is not None:
+                raise self._write_exception
+
+            try:
+                self._network_stream.write(data_to_send, timeout)
+            except Exception as exc:
+                if not isinstance(exc, (_HttpcoreTimeoutException, TimeoutError, socket.timeout)):
+                    self._write_exception = exc
+                self._connection_error = True
+                self._notify_stream_waiters()
+                raise exc
+
     def _response_closed(self, stream_id: int) -> None:
-        self._max_streams_semaphore.release()
-        self._events.pop(stream_id, None)
+        self._release_stream_slot()
+        queued = self._events.pop(stream_id, None)
+        with self._write_lock:
+            if (
+                self._state != _HttpcoreHTTPConnectionState.CLOSED
+                and not self._connection_error
+                and self._h2_state.state_machine.state != _h2_connection.ConnectionState.CLOSED
+            ):
+                unacked = (
+                    sum(
+                        ev.flow_controlled_length
+                        for ev in queued
+                        if isinstance(ev, _h2_events.DataReceived) and ev.flow_controlled_length
+                    )
+                    if queued
+                    else 0
+                )
+                if unacked > 0:
+                    try:
+                        self._h2_state.acknowledge_received_data(unacked, stream_id)
+                    except _h2_exceptions.ProtocolError:
+                        with contextlib.suppress(_h2_exceptions.ProtocolError):
+                            self._h2_state.increment_flow_control_window(unacked, stream_id=None)
+                h2_stream = self._h2_state.streams.get(stream_id)
+                if h2_stream is not None and not h2_stream.closed:
+                    with contextlib.suppress(_h2_exceptions.ProtocolError):
+                        self._h2_state.reset_stream(
+                            stream_id, error_code=_h2_errors.ErrorCodes.CANCEL
+                        )
+                out = self._h2_state.data_to_send()
+                if out:
+                    with contextlib.suppress(Exception):
+                        self._network_stream.write(out, None)
+
+        should_close = False
         with self._state_lock:
             if (
                 self._connection_terminated is not None
                 or self._connection_error
                 or self._h2_state.state_machine.state == _h2_connection.ConnectionState.CLOSED
             ) and not self._events:
-                self.close()
+                should_close = True
             elif self._state == _HttpcoreHTTPConnectionState.ACTIVE and not self._events:
                 self._state = _HttpcoreHTTPConnectionState.IDLE
                 if self._keepalive_expiry is not None:
                     self._expire_at = time.monotonic() + self._keepalive_expiry
                 if self._used_all_stream_ids:
-                    self.close()
+                    should_close = True
+        if should_close:
+            self.close()
 
     def close(self) -> None:
         with self._write_lock:
@@ -2036,13 +2257,72 @@ class _Httplib2HTTP2Connection(_HttpcoreHTTP2Connection):
             self._raw_recv_buf.clear()
             with contextlib.suppress(Exception):
                 self._h2_state.close_connection()
+        self._notify_stream_waiters()
         self._network_stream.close()
+
+
+class _Httplib2HTTP11Connection(_HttpcoreHTTP11Connection):
+    """Subclass of httpcore.HTTP11Connection that binds _active_request only after
+    acquiring exclusive ownership of the connection (_state -> ACTIVE).
+    """
+
+    def _send_request_headers(self, request: _HttpcoreRequest) -> None:
+        stream = getattr(self, "_network_stream", None)
+        if isinstance(stream, _Httplib2SyncStream):
+            stream._active_request = request
+        super()._send_request_headers(request)
 
 
 class _Httplib2HttpcoreConnection(_HttpcoreHTTPConnection):
     """Subclass of httpcore.HTTPConnection that instantiates _Httplib2HTTP2Connection
-    when HTTP/2 is negotiated via ALPN.
+    when HTTP/2 is negotiated via ALPN and never mutates shared SSLContext instances.
     """
+
+    def _connect(self, request: _HttpcoreRequest) -> _HttpcoreNetworkStream:
+        timeouts = request.extensions.get("timeout", {})
+        sni_hostname = request.extensions.get("sni_hostname", None)
+        timeout = timeouts.get("connect", None)
+
+        retries_left = self._retries
+        delays = _httpcore_connection_mod.exponential_backoff(
+            factor=_httpcore_connection_mod.RETRIES_BACKOFF_FACTOR
+        )
+
+        while True:
+            try:
+                if self._uds is None:
+                    stream = self._network_backend.connect_tcp(
+                        host=self._origin.host.decode("ascii"),
+                        port=self._origin.port,
+                        local_address=self._local_address,
+                        timeout=timeout,
+                        socket_options=self._socket_options,
+                    )
+                else:
+                    stream = self._network_backend.connect_unix_socket(
+                        path=self._uds,
+                        timeout=timeout,
+                        socket_options=self._socket_options,
+                    )
+
+                if self._origin.scheme in (b"https", b"wss"):
+                    if self._ssl_context is None:
+                        ssl_context = _httpcore_default_ssl_context()
+                        alpn_protocols = ["h2", "http/1.1"] if self._http2 else ["http/1.1"]
+                        ssl_context.set_alpn_protocols(alpn_protocols)
+                    else:
+                        ssl_context = self._ssl_context
+                    stream = stream.start_tls(
+                        ssl_context=ssl_context,
+                        server_hostname=sni_hostname or self._origin.host.decode("ascii"),
+                        timeout=timeout,
+                    )
+                return stream
+            except (_HttpcoreConnectError, _HttpcoreConnectTimeout):
+                if retries_left <= 0:
+                    raise
+                retries_left -= 1
+                self._network_backend.sleep(next(delays))
 
     def handle_request(self, request: _HttpcoreRequest) -> _HttpcoreResponse:
         if not self.can_handle_request(request.url.origin):
@@ -2064,7 +2344,7 @@ class _Httplib2HttpcoreConnection(_HttpcoreHTTPConnection):
                             keepalive_expiry=self._keepalive_expiry,
                         )
                     else:
-                        self._connection = _HttpcoreHTTP11Connection(
+                        self._connection = _Httplib2HTTP11Connection(
                             origin=self._origin,
                             stream=stream,
                             keepalive_expiry=self._keepalive_expiry,
@@ -2073,10 +2353,6 @@ class _Httplib2HttpcoreConnection(_HttpcoreHTTPConnection):
             self._connect_failed = True
             raise exc
 
-        if isinstance(self._connection, _HttpcoreHTTP11Connection):
-            stream = getattr(self._connection, "_network_stream", None)
-            if isinstance(stream, _Httplib2SyncStream):
-                stream._active_request = request
         return self._connection.handle_request(request)
 
 
@@ -2295,6 +2571,7 @@ class HTTPConnectionWithTimeout(http.client.HTTPConnection):
         self._local = threading.local()
         self._pool_maxsize = pool_maxsize
         self._http2_established = False
+        self._downgrade_lock = threading.Lock()
 
         super().__init__(host, port=port, timeout=timeout)
         if isinstance(self.host, str) and self.host.startswith("[") and self.host.endswith("]"):
@@ -2558,8 +2835,9 @@ class HTTPConnectionWithTimeout(http.client.HTTPConnection):
             if has_nonempty_body:
                 _debug_print("send:", repr(content_bytes))
 
+        pool = self.httpcore_pool
         try:
-            hc_resp = self.httpcore_pool.handle_request(hc_req)
+            hc_resp = pool.handle_request(hc_req)
             if hc_resp.extensions.get("http_version") == b"HTTP/2":
                 self._http2_established = True
             net_stream = hc_resp.extensions.get("network_stream")
@@ -2637,6 +2915,7 @@ class HTTPSConnectionWithTimeout(HTTPConnectionWithTimeout, http.client.HTTPSCon
         self._local = threading.local()
         self._pool_maxsize = pool_maxsize
         self._http2_established = False
+        self._downgrade_lock = threading.Lock()
 
         self.disable_ssl_certificate_validation = disable_ssl_certificate_validation
         self.ca_certs = _resolve_ca_certs(ca_certs)
@@ -2690,36 +2969,55 @@ class HTTPSConnectionWithTimeout(HTTPConnectionWithTimeout, http.client.HTTPSCon
         self._initialized = True
 
     def downgrade_to_http1(self):
-        """Downgrade connection to HTTP/1.1 by disabling HTTP/2 ALPN and recreating the connection pool."""
-        self.enable_http2 = False
-        self._http2_established = False
-        self.close()
-        if hasattr(self, "_context") and self._context is not None:
-            with contextlib.suppress(NotImplementedError, ssl.SSLError):
-                self._context.set_alpn_protocols(["http/1.1"])
-        self._backend = _Httplib2NetworkBackend(self)
-        self.httpcore_pool = _Httplib2ConnectionPool(
-            ssl_context=self._context,
-            max_connections=self._pool_maxsize,
-            max_keepalive_connections=self._pool_maxsize,
-            keepalive_expiry=30.0,
-            http1=True,
-            http2=False,
-            network_backend=self._backend,
-        )
+        """Downgrade connection to HTTP/1.1 by recreating the SSL context and connection pool.
+
+        Idempotent and thread-safe: returns True if this call performed the downgrade,
+        or False if already using HTTP/1.1.
+        """
+        with self._downgrade_lock:
+            if not self.enable_http2:
+                return False
+            self.enable_http2 = False
+            self._http2_established = False
+            old_backend = getattr(self, "_backend", None)
+            old_pool = getattr(self, "httpcore_pool", None)
+            new_context = _build_ssl_context(
+                self.disable_ssl_certificate_validation,
+                self.ca_certs,
+                self.cert_file,
+                self.key_file,
+                maximum_version=self.tls_maximum_version,
+                minimum_version=self.tls_minimum_version,
+                key_password=self.key_password,
+                enable_http2=False,
+                tls_groups=self.tls_groups,
+            )
+            self._context = new_context
+            self._backend = _Httplib2NetworkBackend(self)
+            self.httpcore_pool = _Httplib2ConnectionPool(
+                ssl_context=new_context,
+                max_connections=self._pool_maxsize,
+                max_keepalive_connections=self._pool_maxsize,
+                keepalive_expiry=30.0,
+                http1=True,
+                http2=False,
+                network_backend=self._backend,
+            )
+        if old_backend is not None:
+            old_backend.clear_preconnected()
+        if old_pool is not None:
+            with contextlib.suppress(Exception):
+                old_pool.close()
+        return True
 
     def connect(self):
         """Connect to a host on a given (SSL) port."""
+        if self.enable_http2 and not ENABLE_HTTP2:
+            self.downgrade_to_http1()
         sock = None
         ssl_sock = None
         try:
             sock = self._connect_raw_socket(include_flowinfo=False, timeout=self.timeout)
-            if self.enable_http2 and ENABLE_HTTP2:
-                with contextlib.suppress(NotImplementedError):
-                    self._context.set_alpn_protocols(["h2", "http/1.1"])
-            else:
-                with contextlib.suppress(NotImplementedError):
-                    self._context.set_alpn_protocols(["http/1.1"])
             ssl_sock = self._context.wrap_socket(sock, server_hostname=self.host)
         except (ssl.SSLError, ssl.CertificateError):
             if sock:
@@ -2987,8 +3285,32 @@ class Http:
     def clear_credentials(self):
         """Remove all the names and passwords
         that are used for authentication"""
-        self.credentials.clear()
-        self.authorizations = []
+        with _get_http_lock(self):
+            self.credentials.clear()
+            self.authorizations = []
+
+    @staticmethod
+    def _prepare_replayable_body(body):
+        """Normalize unseekable streams and single-pass iterators so retries, 401 auth
+        challenges, and 307/308 redirects replay the complete request body intact.
+        """
+        if body is None or isinstance(body, (bytes, bytearray, memoryview, str, list, tuple)):
+            return body, None
+        if hasattr(body, "read"):
+            if hasattr(body, "tell") and hasattr(body, "seek"):
+                try:
+                    pos = body.tell()
+                    body.seek(pos)
+                    return body, pos
+                except (OSError, IOError, ValueError, AttributeError):
+                    pass
+            data = body.read()
+            return (data.encode("utf-8") if isinstance(data, str) else bytes(data)), None
+        try:
+            chunks = [c.encode("utf-8") if isinstance(c, str) else bytes(c) for c in body]
+            return b"".join(chunks), None
+        except TypeError:
+            return body, None
 
     def _conn_request(self, conn, request_uri, method, body, headers):
         if RETRIES < 1:
@@ -2996,18 +3318,22 @@ class Http:
 
         i = 0
         seen_bad_status_line = False
+        downgrade_retried = False
         uses_pool = getattr(conn, "_uses_httpcore_pool", False)
         conn_authority = (
             f"{conn.host}:{conn.port}"
             if getattr(conn, "port", None) not in (None, 443)
             else getattr(conn, "host", "")
         )
-        initial_body_pos = body.tell() if hasattr(body, "tell") else None
+        body, initial_body_pos = self._prepare_replayable_body(body)
         while i < RETRIES:
             i += 1
             if initial_body_pos is not None and hasattr(body, "seek"):
                 with contextlib.suppress(Exception):
                     body.seek(initial_body_pos)
+            attempted_h2 = bool(
+                getattr(conn, "_is_https", False) and getattr(conn, "enable_http2", False)
+            )
             try:
                 if not uses_pool and conn.sock is None:
                     conn.connect()
@@ -3027,19 +3353,22 @@ class Http:
                     or (conn_authority and self._is_host_http2_verified(conn_authority))
                 )
                 can_downgrade = (
-                    getattr(conn, "_is_https", False)
-                    and getattr(conn, "enable_http2", False)
+                    not downgrade_retried
+                    and attempted_h2
                     and getattr(self, "auto_downgrade_http2", False)
                     and (not h2_already_verified or _is_h2_http11_required(exc))
                 )
                 if can_downgrade and _should_downgrade_on_error(exc):
-                    if getattr(conn, "debuglevel", 0) > 0 or getattr(self, "debuglevel", 0) > 0:
+                    self._record_host_downgrade(conn_authority)
+                    did_downgrade = conn.downgrade_to_http1()
+                    if did_downgrade is not False and (
+                        getattr(conn, "debuglevel", 0) > 0 or getattr(self, "debuglevel", 0) > 0
+                    ):
                         _debug_print(
                             f"auto-downgrade: HTTP/2 failed for {conn.host} ({type(exc).__name__}: {exc}), "
                             f"falling back to HTTP/1.1 and retrying"
                         )
-                    self._record_host_downgrade(conn_authority)
-                    conn.downgrade_to_http1()
+                    downgrade_retried = True
                     i = 0
                     continue
 
@@ -3133,7 +3462,11 @@ class Http:
         """Do the actual request using the connection object
         and also follow one level of redirects if necessary"""
 
-        auths = [(auth.depth(request_uri), auth) for auth in self.authorizations if auth.inscope(host, request_uri)]
+        body, initial_body_pos = self._prepare_replayable_body(body)
+
+        with _get_http_lock(self):
+            auth_snapshot = list(self.authorizations)
+        auths = [(auth.depth(request_uri), auth) for auth in auth_snapshot if auth.inscope(host, request_uri)]
         auth_obj = auths and sorted(auths)[0][1] or None
         if auth_obj:
             auth_obj.request(method, request_uri, headers, body)
@@ -3142,17 +3475,47 @@ class Http:
 
         if auth_obj:
             if auth_obj.response(response, body):
+                if initial_body_pos is not None and hasattr(body, "seek"):
+                    with contextlib.suppress(Exception):
+                        body.seek(initial_body_pos)
                 auth_obj.request(method, request_uri, headers, body)
                 (response, content) = self._conn_request(conn, request_uri, method, body, headers)
                 response._stale_digest = 1
 
         if response.status == 401:
             for authorization in self._auth_from_challenge(host, request_uri, headers, response, content):
+                if initial_body_pos is not None and hasattr(body, "seek"):
+                    with contextlib.suppress(Exception):
+                        body.seek(initial_body_pos)
                 authorization.request(method, request_uri, headers, body)
                 (response, content) = self._conn_request(conn, request_uri, method, body, headers)
                 if response.status != 401:
-                    self.authorizations.append(authorization)
                     authorization.response(response, body)
+                    with _get_http_lock(self):
+                        matched_same_nonce = False
+                        retained = []
+                        for existing in self.authorizations:
+                            if (
+                                existing.host == authorization.host
+                                and existing.path == authorization.path
+                                and type(existing) is type(authorization)
+                            ):
+                                if (
+                                    isinstance(existing, DigestAuthentication)
+                                    and existing.challenge.get("nonce") == authorization.challenge.get("nonce")
+                                ):
+                                    with _get_auth_lock(existing):
+                                        existing.challenge["nc"] = max(
+                                            existing.challenge["nc"],
+                                            authorization.challenge["nc"],
+                                        )
+                                    retained.append(existing)
+                                    matched_same_nonce = True
+                                continue
+                            retained.append(existing)
+                        if not matched_same_nonce:
+                            retained.append(authorization)
+                        self.authorizations = retained
                     break
 
         if self.follow_all_redirects or method in self.safe_methods or response.status in (303, 308):
@@ -3205,6 +3568,9 @@ class Http:
                                 del headers["cookie"]
                             if "host" in headers:
                                 del headers["host"]
+                        if body is not None and initial_body_pos is not None and hasattr(body, "seek"):
+                            with contextlib.suppress(Exception):
+                                body.seek(initial_body_pos)
                         (response, content) = self.request(
                             location, method=redirect_method, body=body, headers=headers, redirections=redirections - 1,
                         )
